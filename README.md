@@ -1,0 +1,83 @@
+# VLA-Franka
+
+Jetson 采集三路图像和七关节位置，将观测及语言指令发给 RTX 3090 主机。服务端返回动作序列，Jetson 每轮只执行第一步，收到 C++ 控制器确认后重新观测。网络请求在控制回调之外完成。
+
+**当前为联调框架。** 默认使用合成图像、模拟关节和零动作模型，无需 GPU 或机器人。尚未接入训练权重，未在 Jetson、真实相机或 Franka 上验证。
+
+## 网络与配置
+
+两端各放一份仓库，以下命令都在仓库根目录执行。按现场地址修改两端 YAML。
+
+| 文件 | 默认值 | 用途 |
+| --- | --- | --- |
+| config/network.yaml | Jetson 192.168.1.20，3090 主机 192.168.1.30，TCP 8000 | 客户端访问 server_ip，服务端监听 bind |
+| config/robot.yaml | Jetson 有线口 172.16.0.1，Franka 172.16.0.2 | 独立网线直连，libfranka 使用 robot_ip |
+| config/camera.yaml | front、left、wrist 分别为 /dev/video0、2、4 | 按实际机位修改，可用 /dev/v4l/by-id/ 下的稳定路径 |
+
+jetson_ip 和 jetson_fci_ip 仅记录地址。请在系统里分别配置局域网和直连口，示例两网段均用 /24，直连口不设默认网关。服务默认监听全部接口，HTTP 没有加密和认证，仅用于可信隔离网络，防火墙只允许 Jetson 访问该端口。单机测试可把 bind 改成 127.0.0.1。
+
+## 安装和模拟
+
+Jetson 和 RTX 3090 主机分别安装适合各自 CPU 架构的 Conda。在两端的仓库根目录各创建一次环境，单机测试只需创建一次。
+
+```bash
+conda env create -f environment.yml
+conda activate maniways
+python -c "import cv2, numpy, yaml; print(cv2.__version__)"
+```
+
+每次打开新终端，先执行 `conda activate maniways`。更新已有环境时执行 `conda env update -n maniways -f environment.yml`。
+
+两端共用 Python 3.10 和 conda-forge 的 OpenCV、NumPy、PyYAML，无需另装 requirements.txt。Jetson 默认按 USB 摄像头配置。若使用依赖 JetPack 的 CSI 相机，请先确认环境内 OpenCV 支持所需的 GStreamer 后端，并相应修改采集代码。模型依赖和 libfranka 需按下文单独配置。
+
+在 Jetson 或单机测试电脑上准备 CMake 3.16+ 和 C++17 编译器，构建并测试。
+
+```bash
+cmake -S . -B build -DWITH_FRANKA=OFF
+cmake --build build -j4
+python3 -m unittest discover -s tests -v
+```
+
+在 3090 主机或单机测试的第一个终端启动服务。
+
+```bash
+python3 -m server.inference_server
+```
+
+在另一个终端按场景选择一条命令。默认只运行一轮，--local 仅覆盖服务器地址。
+
+```bash
+# 单机模拟
+python3 -m jetson.vla_client --local --steps 3
+# Jetson 通过局域网连接 3090，模拟相机与机器人
+python3 -m jetson.vla_client --steps 3
+# Jetson 使用真实相机，机器人仍为模拟
+python3 -m jetson.vla_client --cameras --steps 5 --instruction "拿起红色方块"
+```
+
+成功时服务端显示 POST /infer 200，客户端每轮打印 sim、请求 ID、关节位置和七个零增量。模拟器直接更新轨迹终点，不模拟动力学或真实耗时。
+
+## 接入 VLA
+
+在 server/vla_model.py 的 VLAModel 初始化函数中加载权重并选择 GPU，按所选模型另装推理依赖。predict(images, q, instruction) 接收三路 RGB uint8 HWC 数组字典、按 J1 到 J7 排列的弧度列表和指令字符串。模型专用缩放、裁剪和归一化可放入 server/preprocessing.py。输出需反归一化并转为 Python 二维列表。笛卡尔动作和夹爪指令需要另行适配。
+
+POST /infer 使用 JSON。请求含 id、instruction、q 和 images，图像按 front、left、wrist 键传输 Base64 JPEG，整个请求上限 12 MiB。响应示例为
+
+```json
+{"id":"与请求相同","type":"joint_delta_rad","actions":[[0,0,0,0,0,0,0]]}
+```
+
+每次可返回 1 至 32 步。客户端检查所有动作的维度、有限值和单关节增量，丢弃未执行的后续步骤。默认从采集开始到取出动作最多 0.5 秒，HTTP 套接字超时 2 秒。超时、相机失败或校验失败时客户端退出，不重放旧动作。三路依次 grab 再解码，无硬件同步，计时不包含相机内部缓存。若频繁过期，先在模拟模式检查采集、网络和推理耗时。
+
+## Franka 真机接口（待验证）
+
+Jetson 需安装与机器人系统兼容的 libfranka 和开发文件，按 [Franka 官方文档](https://frankarobotics.github.io/docs/) 检查 FCI、实时内核、权限和通信性能。先完成现场风险评估，确认急停、负载、碰撞保护和工作空间。按具体机型及现场限制填写 robot.yaml 中 hardware_min 和 hardware_max 两组七关节弧度值，默认留空禁止启动。不要直接套用模拟范围。
+
+```bash
+cmake -S . -B build -DWITH_FRANKA=ON
+cmake --build build -j4
+# 仅在确认仍使用零动作占位模型时用于读取状态，换模型后同一命令可能驱动机器人
+python3 -m jetson.vla_client --hardware --cameras --steps 1
+```
+
+零增量跳过运动控制。非零动作从控制器期望位置 q_d 开始五次多项式插值。step_s 允许 0.5 至 10 秒，max_delta_rad 上限 0.02。C++ 检查关节范围和跟踪偏差，未实现环境碰撞检测、独立看门狗或完整动力学约束验证。已下发的动作不依赖网络继续执行，断网或退出客户端不能作为急停。真机运动前需独立验证控制回调、动作方向、相机时序和保护机制。

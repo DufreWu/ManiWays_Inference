@@ -1,0 +1,5 @@
+jetson_ip: 192.168.1.20    # LAN, for reference
+server_ip: 192.168.1.30   # RTX 3090
+bind: 0.0.0.0
+port: 8000
+timeout_s: 2

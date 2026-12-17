@@ -1,0 +1,8 @@
+devices:
+  front: /dev/video0
+  left: /dev/video2
+  wrist: /dev/video4
+width: 640
+height: 480
+fps: 30
+jpeg_quality: 85
