@@ -1,8 +1,11 @@
-devices:
-  front: /dev/video0
-  left: /dev/video2
-  wrist: /dev/video4
+serial_numbers:
+  front: 0
+  left: 0
+  wrist: 0
+resolution: HD720
+fps: 30
+depth_mode: NONE
+jpeg_quality: 85
+# Synthetic mode uses these dimensions when --cameras is not enabled.
 width: 640
 height: 480
-fps: 30
-jpeg_quality: 85

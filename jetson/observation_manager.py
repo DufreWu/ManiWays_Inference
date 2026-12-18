@@ -10,4 +10,10 @@ def observe(cameras, controller, instruction):
     controller.stdin.write("state\n")
     controller.stdin.flush()
     q = joints(list(map(float, controller.stdout.readline().split())))
-    return started, dict(id=uuid.uuid4().hex, instruction=instruction, images=images, q=q)
+    return started, dict(
+        id=uuid.uuid4().hex,
+        instruction=instruction,
+        images=images,
+        q=q,
+        camera_metadata=cameras.last_capture_metadata,
+    )
