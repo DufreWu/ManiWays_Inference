@@ -28,7 +28,20 @@ RTX 3090 :8000 <-- JSON/images -- Jetson -- JSON/actions --> Panda2018 :9000
 - `server/`：RTX 3090 上的 VLA 推理服务和现有预处理、模型实现。
 - `jetson/`：相机采集、观测、推理客户端、动作缓冲和 Panda2018 HTTP 客户端。
 - `robot/`：Panda2018 HTTP 机器人服务以及迁移后的全部 Franka C++ 文件。
+- `dashboard/`：Jetson 侧 FastAPI 操作员控制台；默认只读，复用现有 RobotClient、验证和确认流程。
 - `config/`：三端共享的网络、相机、模型和机器人配置。
+
+## Jetson Web 控制台
+
+`dashboard/` 提供机器人状态、七关节位置、单关节位移目标预览、验证结果和 JSONL 审计记录。控制台默认不会发送 `/action`；物理执行必须同时满足 Panda2018 `hardware --enable-motion`、控制台 `--enable-motion` 和操作员准确输入 `EXECUTE`。控制台复用现有 Panda2018 安全接口并在确认后重新读取状态、重新验证；也会拒绝并发、过期和未验证计划。
+
+安全只读启动：
+
+```bash
+python3 -m dashboard --host 0.0.0.0 --port 8080
+```
+
+Jetson 部署、防火墙、SSH 转发、显式运动启用和 mock 集成测试详见 [`dashboard/README.md`](dashboard/README.md)。HTTP 服务没有认证，加密或公网暴露前必须实施访问控制。
 
 ## 配置
 

@@ -1,3 +1,6 @@
 numpy
 PyYAML
 opencv-python-headless
+fastapi
+uvicorn
+httpx

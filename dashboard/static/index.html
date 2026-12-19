@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ManiWays 机器人控制台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="ManiWays 首页">
+        <span class="brand-mark">M</span>
+        <span><b>ManiWays</b><small>Robot Operations</small></span>
+      </a>
+
+      <nav class="phase-nav" aria-label="功能阶段">
+        <button class="phase active" type="button" data-phase="1">
+          <span class="phase-number">01</span><span><b>机器人监控</b><small>连接 · 状态 · 关节</small></span><i></i>
+        </button>
+        <button class="phase active" type="button" data-phase="2">
+          <span class="phase-number">02</span><span><b>模拟控制</b><small>预览 · Validation</small></span><i></i>
+        </button>
+        <button class="phase active" type="button" data-phase="3">
+          <span class="phase-number">03</span><span><b>安全硬件运动</b><small>确认 · 执行 · 验证</small></span><i></i>
+        </button>
+        <button class="phase planned" type="button" data-phase="4">
+          <span class="phase-number">04</span><span><b>视觉与末端位姿</b><small>相机流 · TCP Pose</small></span><em>规划</em>
+        </button>
+        <button class="phase planned" type="button" data-phase="5">
+          <span class="phase-number">05</span><span><b>ManiWays 推理</b><small>模型 · 动作轨迹</small></span><em>规划</em>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <span>控制台安全级别</span>
+        <strong id="sidebar-permission">默认只读</strong>
+        <p>所有执行动作都必须经过最新状态验证。</p>
+      </div>
+    </aside>
+
+    <div class="content-shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">MANIWAYS INFERENCE / OPERATOR CONSOLE</p>
+          <h1>机器人运行控制台</h1>
+        </div>
+        <div class="header-actions">
+          <div id="connection" class="connection offline"><span></span><b>正在连接</b></div>
+          <div class="operator-badge"><span>OP</span><div><b>操作员</b><small>已授权用户</small></div></div>
+        </div>
+      </header>
+
+      <main>
+        <section class="hero panel">
+          <div class="hero-copy">
+            <div class="section-kicker"><span class="live-pill">LIVE</span><p class="eyebrow">Phase 1 · 连接与状态监控</p></div>
+            <h2 id="mode-heading">等待机器人服务</h2>
+            <p id="mode-description">连接 Panda2018 Robot Server 后，将显示实时运行模式和关节状态。</p>
+          </div>
+          <div class="permission" id="permission-card">
+            <div class="permission-icon" aria-hidden="true">◇</div>
+            <div><span class="permission-label">MOTION PERMISSION</span><strong id="permission">只读模式</strong><small id="permission-note">Dashboard 运动执行未启用</small></div>
+          </div>
+        </section>
+
+        <section class="metrics" aria-label="机器人状态">
+          <article class="metric"><span class="metric-icon blue">⌁</span><div><small>控制器</small><strong id="controller-status">—</strong></div></article>
+          <article class="metric"><span class="metric-icon violet">↗</span><div><small>已执行动作</small><strong id="actions-count">—</strong></div></article>
+          <article class="metric"><span class="metric-icon green">◷</span><div><small>运行时长</small><strong id="uptime">—</strong></div></article>
+          <article class="metric"><span class="metric-icon amber">◌</span><div><small>状态时延</small><strong id="state-age">—</strong></div></article>
+        </section>
+
+        <section class="workspace">
+          <article class="panel joints-panel">
+            <div class="section-heading">
+              <div><p class="eyebrow">REAL-TIME TELEMETRY</p><h2>七轴关节角度</h2><p>Robot Server 每秒刷新一次关节位置。</p></div>
+              <span class="live-dot"><i></i> 1 Hz</span>
+            </div>
+            <div id="joints" class="joints-grid"></div>
+          </article>
+
+          <article class="panel command-panel">
+            <div class="section-heading">
+              <div><p class="eyebrow">Phase 2–3 · MOTION WORKFLOW</p><h2>单关节运动规划</h2><p>先模拟与验证，再由操作员显式确认执行。</p></div>
+              <span class="read-only">安全门禁</span>
+            </div>
+            <form id="preview-form">
+              <label>目标关节
+                <select id="joint" required>
+                  <option value="1">J1 · 关节 1</option><option value="2">J2 · 关节 2</option>
+                  <option value="3">J3 · 关节 3</option><option value="4">J4 · 关节 4</option>
+                  <option value="5">J5 · 关节 5</option><option value="6">J6 · 关节 6</option>
+                  <option value="7">J7 · 关节 7</option>
+                </select>
+              </label>
+              <div class="field-row">
+                <label>相对位移 <small>rad</small><input id="displacement" type="number" step="0.0001" value="0.001" required></label>
+                <label>轨迹时长 <small>s</small><input id="duration" type="number" step="0.1" value="0.5" required></label>
+              </div>
+              <div class="limits"><span id="delta-limit">最大位移 —</span><span id="duration-limit">时长范围 —</span></div>
+              <button class="secondary" type="submit"><span>◇</span> 验证并预览目标</button>
+            </form>
+
+            <div id="preview" class="preview hidden">
+              <div class="preview-title"><span>目标已验证</span><b id="preview-badge">DRY RUN</b></div>
+              <p id="preview-summary"></p>
+              <div id="target-joints" class="target-values"></div>
+              <label class="confirm-field">操作员确认
+                <input id="confirmation" type="text" autocomplete="off" placeholder="准确输入 EXECUTE">
+              </label>
+              <button id="execute" class="danger" type="button" disabled>执行已验证动作</button>
+              <p class="safety-note">确认后会重新读取关节、模式和运动权限，并生成新的 Robot Server 一次性命令。</p>
+            </div>
+          </article>
+        </section>
+
+        <section class="roadmap panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">PLATFORM ROADMAP</p><h2>五阶段能力</h2><p>当前实现覆盖状态监控、模拟控制与安全硬件执行。</p></div>
+          </div>
+          <div class="roadmap-grid">
+            <article class="roadmap-card complete"><span>01</span><b>连接与监控</b><small>连接状态 · 七关节角度 · 机器人状态</small><em>已实现</em></article>
+            <article class="roadmap-card complete"><span>02</span><b>模拟与预览</b><small>模拟控制 · 动作预览 · Validation</small><em>已实现</em></article>
+            <article class="roadmap-card complete"><span>03</span><b>安全硬件控制</b><small>验证 · 操作员确认 · 位置回检</small><em>按权限启用</em></article>
+            <article class="roadmap-card planned"><span>04</span><b>视觉与位姿</b><small>摄像头画面 · 末端执行器位姿</small><em>模块接口预留</em></article>
+            <article class="roadmap-card planned"><span>05</span><b>ManiWays 推理</b><small>模型推理 · 动作轨迹可视化</small><em>模块接口预留</em></article>
+          </div>
+        </section>
+
+        <section class="panel audit-panel">
+          <div class="section-heading"><div><p class="eyebrow">AUDIT TRAIL</p><h2>操作与验证记录</h2></div><button id="refresh-events" class="icon-button" type="button">刷新记录</button></div>
+          <div id="events" class="events"><p class="empty">暂无控制台操作记录。</p></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="alert"></div>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

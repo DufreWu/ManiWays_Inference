@@ -7,3 +7,6 @@ dependencies:
   - numpy
   - pyyaml
   - opencv
+  - fastapi
+  - uvicorn
+  - httpx

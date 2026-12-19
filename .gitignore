@@ -6,3 +6,4 @@ franka_controller/build/
 config/deployment.json
 
 /build/
+/dashboard/logs/
