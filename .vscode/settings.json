@@ -2,7 +2,7 @@
     "python-envs.defaultEnvManager": "ms-python.python:conda",
     "python-envs.defaultPackageManager": "ms-python.python:conda",
     "cmake.configureArgs": [
-        "-DWITH_FRANKA=ON"
+        "-DWITH_FRANKA=OFF"
     ],
     "cmake.sourceDirectory": "${workspaceFolder}"
 }

@@ -1,24 +1,56 @@
-# VLA-Franka
+# ManiWays Inference
 
-Jetson 采集三路图像和七关节位置，将观测及语言指令发给 RTX 3090 主机。服务端返回动作序列，Jetson 每轮只执行第一步，收到 C++ 控制器确认后重新观测。网络请求在控制回调之外完成。
+ManiWays 保留原有三相机观测、A028-K4 推理接口和零动作 mock 模型实现，并将机器人控制从 Jetson 分离到 Panda2018。
 
-**当前为联调框架。** 默认使用合成图像、模拟关节和零动作模型，无需 GPU 或机器人。尚未接入训练权重，未在 Jetson、真实相机或 Franka 上验证。
+## 分布式拓扑
 
-## 网络与配置
-
-两端各放一份仓库，以下命令都在仓库根目录执行。按现场地址修改两端 YAML。
-
-| 文件 | 默认值 | 用途 |
+| 设备 | 地址 | 职责 |
 | --- | --- | --- |
-| config/network.yaml | Jetson 192.168.1.20，3090 主机 192.168.1.30，TCP 8000 | 客户端访问 server_ip，服务端监听 bind |
-| config/robot.yaml | Jetson 有线口 172.16.0.1，Franka 172.16.0.2 | 独立网线直连，libfranka 使用 robot_ip |
-| config/camera.yaml | front、left、wrist 的 ZED 序列号 | 按实际相机序列号填写，三个序列号必须不同且非零 |
+| RTX 3090 | 192.168.50.57 | VLA HTTP 推理服务，端口 8000 |
+| Jetson | 192.168.50.72 / 192.168.8.103 | 三路 ZED、观测管理、VLA 客户端、动作调度 |
+| Panda2018 | 192.168.8.101 / 172.16.0.5 | 机器人 HTTP 服务、libfranka、轨迹生成、安全监控 |
+| Franka Control Box | 172.16.0.50 | 通过 FCI 与 Panda2018 连接 |
 
-jetson_ip 和 jetson_fci_ip 仅记录地址。请在系统里分别配置局域网和直连口，示例两网段均用 /24，直连口不设默认网关。服务默认监听全部接口，HTTP 没有加密和认证，仅用于可信隔离网络，防火墙只允许 Jetson 访问该端口。单机测试可把 bind 改成 127.0.0.1。
+Jetson 通过 192.168.8 网段访问 Panda2018 的端口 9000。Panda2018 经独立 172.16.0 网段访问 Franka Control Box。不要把 Robot Server 地址与 Control Box 的 FCI 地址混用。
 
-## 安装和模拟
+```text
+RTX 3090 :8000 <-- JSON/images -- Jetson -- JSON/actions --> Panda2018 :9000
+                                                            |
+                                                            | libfranka / FCI
+                                                            v
+                                                Franka Control Box 172.16.0.50
+```
 
-Jetson 和 RTX 3090 主机分别安装适合各自 CPU 架构的 Conda。在两端的仓库根目录各创建一次环境，单机测试只需创建一次。
+所有 HTTP 服务仅用于可信隔离网络。服务没有认证或加密，应在防火墙中只允许对应设备访问端口 8000 和 9000。
+
+## 目录职责
+
+- `server/`：RTX 3090 上的 VLA 推理服务和现有预处理、模型实现。
+- `jetson/`：相机采集、观测、推理客户端、动作缓冲和 Panda2018 HTTP 客户端。
+- `robot/`：Panda2018 HTTP 机器人服务以及迁移后的全部 Franka C++ 文件。
+- `config/`：三端共享的网络、相机、模型和机器人配置。
+
+## 配置
+
+`config/network.yaml` 保存完整拓扑。三台设备都应使用仓库根目录的配置副本，实际地址偏离默认值时同步修改：
+
+- `server_ip`: RTX 3090，默认 192.168.50.57
+- `jetson_ip`: 192.168.50.72
+- `robot_server_ip`: Panda2018，默认 192.168.8.101
+- `robot_ip`: Franka Control Box，默认 172.16.0.50
+
+`config/robot.yaml` 明确区分：
+
+- `model_action_interval_s: 0.05`：A028-K4 动作语义间隔，仅用于校验模型元数据，不传给控制器。
+- `trajectory_duration_s: 0.5`：Panda2018 实际执行一个关节增量所用的最短安全时长。
+
+这避免把模型的 20 Hz 间隔误当作可以被 libfranka 执行的 0.05 秒五次多项式轨迹。Jetson 每轮仍只消费模型 horizon 的第一步并重新规划，因此有效控制频率由采集、推理、网络和轨迹时长共同决定。不得为匹配 20 Hz 而绕过 C++ 的 0.5 到 10 秒轨迹时长限制。
+
+`hardware_min` 和 `hardware_max` 必须按现场机型和风险评估显式填写。默认 `null` 会阻止 read-only/hardware 控制器启动。不要直接使用模拟关节范围。
+
+## 安装
+
+公共 Python 环境只增加标准库 HTTP 客户端/服务端，不需要 FastAPI、Flask 等额外服务依赖：
 
 ```bash
 conda env create -f environment.yml
@@ -26,89 +58,166 @@ conda activate maniways
 python -c "import cv2, numpy, yaml; print(cv2.__version__)"
 ```
 
-每次打开新终端，先执行 `conda activate maniways`。更新已有环境时执行 `conda env update -n maniways -f environment.yml`。
+真实相机仅在 Jetson 额外安装与 JetPack 匹配的 ZED SDK 和 `pyzed`。合成相机模式不需要 ZED SDK。
 
-两端共用 Python 3.10 和 conda-forge 的 OpenCV、NumPy、PyYAML，无需另装 requirements.txt。Jetson 启用真实相机时另需安装与 JetPack 匹配的 ZED SDK 和 `pyzed` Python API；模拟模式不需要。模型依赖和 libfranka 需按下文单独配置。
+## Panda2018 C++ 构建
 
-在 Jetson 或单机测试电脑上准备 CMake 3.16+ 和 C++17 编译器，构建并测试。
+Panda2018 端使用 CMake 3.16+ 和 C++17。默认只构建不依赖 libfranka 的模拟控制器：
 
 ```bash
 cmake -S . -B build -DWITH_FRANKA=OFF
-cmake --build build -j4
+cmake --build build --target franka_controller -j4
+```
+
+真实机读取/控制使用现有 libfranka，不修改 ROS 或 libfranka 安装：
+
+```bash
+cmake -S . -B build \
+  -DWITH_FRANKA=ON \
+  -DFRANKA_DIR=/opt/ros/noetic/lib/x86_64-linux-gnu/cmake/Franka
+cmake --build build --target franka_controller read_robot -j4
+```
+
+若 `FrankaConfig.cmake` 位置与上述路径一致，`-DFRANKA_DIR` 可省略。不要使用 Jetson 的旧 C++ 控制器路径；Franka 源码已全部位于 `robot/`。
+
+## 安全模式
+
+Panda2018 机器人服务支持：
+
+- `mock`（默认）：纯 Python 模拟，允许模拟状态更新；不连接 Franka。
+- `read-only`：连接 libfranka，只回答状态；不执行控制动作。需要构建 `WITH_FRANKA=ON`。
+- `dry-run`：仅执行与 C++ 一致的有限值、关节范围、增量、时长和状态检查；不连接硬件、不改变状态。
+- `hardware`：连接 libfranka，但必须同时传入 `--enable-motion`。启动配置仍需有效的 hardware limits。
+
+C++ 继续保留以下检查：
+
+- 每个关节增量不超过 `max_delta_rad`，且配置不得超过 0.02 rad；
+- 起始和目标位置都在配置关节范围内；
+- 轨迹时长在 0.5 到 10 秒内；
+- 硬件起始观测与命令位置偏差不超过 0.005 rad；
+- 实时过程中的实际位置与期望位置偏差不超过 0.02 rad。
+
+服务器还在网络动作执行前检查 `expected_q`，偏差超过 `expected_state_tolerance_rad` 时拒绝动作。当前未实现环境碰撞检测、完整动力学验证或独立看门狗。网络断开、进程退出和软件 dry-run 不能替代急停。
+
+## 机器人 HTTP API（9000）
+
+- `GET /state`：返回 `q`、服务器模式、时间戳和运动使能状态。
+- `GET /status` 或 `/health`：返回控制器状态、已执行动作数和运行时间。
+- `POST /validate`：检查 `action` 和 `duration_s`，不运动。
+- `POST /action`（兼容 `/move`）：执行或模拟动作。`read-only`/`dry-run` 只返回校验结果。
+
+动作 JSON 示例：
+
+```json
+{
+  "action": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+  "duration_s": 0.5,
+  "expected_q": [0.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0]
+}
+```
+
+## 无物理运动测试
+
+在任一开发电脑仓库根目录执行：
+
+```bash
+cmake -S . -B build -DWITH_FRANKA=OFF
+cmake --build build --target franka_controller -j4
 python3 -m unittest discover -s tests -v
 ```
 
-在 3090 主机或单机测试的第一个终端启动服务。
+测试使用随机本地端口，启动 mock 推理服务和 mock Panda2018 服务，经过相机合成、观测、8000 推理协议、动作校验和 9000 机器人协议。没有任何真实运动。RTX 检查点未挂载时，仅依赖完整检查点的契约测试会跳过。
+
+## 各设备启动
+
+### 1. RTX 3090（192.168.50.57）
 
 ```bash
+cd ManiWays_Inference
+conda activate maniways
 python3 -m server.inference_server
 ```
 
-在另一个终端按场景选择一条命令。默认只运行一轮，--local 仅覆盖服务器地址。
+默认 `config/model.yaml` 使用 mock 零动作模型，保留原 ManiWays 实现。启用 RDT 前必须准备已验证的 ManiWays 专用 runtime、权重及检查点契约。
+
+### 2. Panda2018（192.168.8.101 / 172.16.0.5）
+
+先启动最安全的 mock 端到端联调：
 
 ```bash
-# 单机模拟
-python3 -m jetson.vla_client --local --steps 3
-# Jetson 通过局域网连接 3090，模拟相机与机器人
-python3 -m jetson.vla_client --steps 3
-# Jetson 使用真实相机，机器人仍为模拟
-python3 -m jetson.vla_client --cameras --steps 5 --instruction "拿起红色方块"
+cd ManiWays_Inference
+conda activate maniways
+python3 -m robot.robot_server --mode mock
 ```
 
-成功时服务端显示 POST /infer 200，客户端每轮打印 sim、请求 ID、关节位置和七个零增量。模拟器直接更新轨迹终点，不模拟动力学或真实耗时。
-
-## 接入 VLA
-
-在 server/vla_model.py 的 VLAModel 初始化函数中加载权重并选择 GPU，按所选模型另装推理依赖。predict(images, q, instruction, camera_metadata) 接收三路 RGB uint8 HWC 数组字典、按 J1 到 J7 排列的弧度列表、指令字符串和逐路相机元数据。模型专用缩放、裁剪和归一化可放入 server/preprocessing.py。输出需反归一化并转为 Python 二维列表。笛卡尔动作和夹爪指令需要另行适配。
-
-POST /infer 使用 JSON。请求含 id、instruction、q、images 和 camera_metadata，图像按 front、left、wrist 键传输 Base64 JPEG，整个请求上限 12 MiB。响应示例为
-
-```json
-{"id":"与请求相同","type":"joint_delta_rad","actions":[[0,0,0,0,0,0,0]]}
-```
-
-每次可返回 1 至 32 步。客户端检查所有动作的维度、有限值和单关节增量，丢弃未执行的后续步骤。默认从采集开始到取出动作最多 0.5 秒，HTTP 套接字超时 2 秒。超时、相机失败或校验失败时客户端退出，不重放旧动作。三路依次 grab 再解码，无硬件同步，计时不包含相机内部缓存。若频繁过期，先在模拟模式检查采集、网络和推理耗时。
-
-## Franka 真机接口（待验证）
-
-Jetson 需安装与机器人系统兼容的 libfranka 和开发文件，按 [Franka 官方文档](https://frankarobotics.github.io/docs/) 检查 FCI、实时内核、权限和通信性能。先完成现场风险评估，确认急停、负载、碰撞保护和工作空间。按具体机型及现场限制填写 robot.yaml 中 hardware_min 和 hardware_max 两组七关节弧度值，默认留空禁止启动。不要直接套用模拟范围。
+只读硬件状态（不运动）：
 
 ```bash
-cmake -S . -B build -DWITH_FRANKA=ON
+cmake -S . -B build -DWITH_FRANKA=ON \
+  -DFRANKA_DIR=/opt/ros/noetic/lib/x86_64-linux-gnu/cmake/Franka
 cmake --build build -j4
-# 仅在确认仍使用零动作占位模型时用于读取状态，换模型后同一命令可能驱动机器人
-python3 -m jetson.vla_client --hardware --cameras --steps 1
+python3 -m robot.robot_server --mode read-only
 ```
 
-零增量跳过运动控制。非零动作从控制器期望位置 q_d 开始五次多项式插值。step_s 允许 0.5 至 10 秒，max_delta_rad 上限 0.02。C++ 检查关节范围和跟踪偏差，未实现环境碰撞检测、独立看门狗或完整动力学约束验证。已下发的动作不依赖网络继续执行，断网或退出客户端不能作为急停。真机运动前需独立验证控制回调、动作方向、相机时序和保护机制。
+不连接机器人、仅测试网络动作与安全限制：
 
-## ZED 真实相机
+```bash
+python3 -m robot.robot_server --mode dry-run
+```
 
-在 Jetson 上先安装与硬件和 JetPack 版本匹配的 ZED SDK，再安装其 Python API（通常为 `pyzed`）。运行
-`ZED_Explorer -a` 或 `ZED_Diagnostic -c` 确认 SDK 能识别三台相机及各自序列号，避免 USB 带宽不足。
-`pyzed.sl` 由相机代码按需导入，因此 `--cameras` 关闭时仍可运行无 ZED SDK 的模拟模式。
+物理运动必须经过独立风险评估后显式启动，且 Jetson 必须传入 `--motion`：
 
-在 `config/camera.yaml` 中填写：
+```bash
+python3 -m robot.robot_server --mode hardware --enable-motion
+```
 
-- `serial_numbers`：front、left、wrist 三台相机的序列号；
-- `resolution`：ZED SDK 分辨率枚举名，例如 `VGA`、`HD720`、`HD1080`；
-- `fps`：三台相机共同帧率；
-- `depth_mode: NONE`：仅采集 RGB 时关闭深度计算以降低负载。
+只有完成网络、FCI、实时内核、急停、负载、碰撞参数、限位、动作方向和低速验证后才能使用该命令。
 
-每轮代码先对三台相机调用 `grab()`，再读取各自左目 `VIEW.LEFT` 图像。发给模型前图像统一转换为 RGB，随后才编码为 JPEG。
-请求额外包含 `camera_metadata`，每个视角分别记录 `serial_number`、ZED SDK 提供的 `timestamp_ns`，以及左右目内参、畸变参数和双目变换矩阵。三路 timestamp 来自各自相机时钟；当前不是硬件触发同步，分析跨相机时序时需检查其时钟来源和偏差。
+### 3. Jetson（192.168.50.72 / 192.168.8.103）
 
-## Language Embedding
+合成相机连接真实网络服务，机器人仍为 mock：
 
-A028-K4 的训练配置使用 `google/t5-v1_1-xxl`：预计算特征维度为 4096，模型最大语言条件长度为 1024，训练时启用 `precomp_lang_embed: true`。`data_contract/language.pt` 包含版本、模型名、指令、`(21, 4096)` 的 `bfloat16` embeddings，以及 `(1, 4096)` 的空指令 embeddings；该文件没有显式保存 attention mask，因此预计算模式按有效序列长度重建全 `True` 的 mask。
+```bash
+cd ManiWays_Inference
+conda activate maniways
+python3 -m jetson.vla_client --steps 3 --instruction "Hold position"
+```
 
-训练指令为：`Pick up the cube, move it to the green airborne target, and hold it still.`。
+启用三路真实 ZED：
 
-`config/model.yaml` 支持两种模式：
+```bash
+python3 -m jetson.vla_client --cameras --steps 5 --instruction "Hold position"
+```
 
-- `language.mode: precomputed`：默认，与训练配置一致；只接受 `language.pt` 中的指令，不加载 T5 模型。
-- `language.mode: online`：从本地 `google/t5-v1_1-xxl` tokenizer/encoder 实时编码，最大输入长度 1024，输出与 tokenizer mask 同步传入模型。
+先验证动作但不运动：
 
-模型统一保存在 `/home/tiers/models/rdt/encoders/t5-v1_1-xxl`，始终使用 `local_files_only: true`，推理不会隐式访问 Hugging Face。两种模式均校验特征维度 4096、最大序列长度 1024、attention mask 和 `bfloat16` dtype；校验失败会中止启动或明确返回推理错误。
+```bash
+python3 -m jetson.vla_client --cameras --dry-run --steps 1 \
+  --instruction "Hold position"
+```
 
-已在 GPU 1 上离线验证训练指令：tokenizer 输出 `(1, 21)`、有效 mask 长度 21；T5 Encoder 输出 `(1, 21, 4096)`、`torch.bfloat16`。在线特征与 `language.pt` 的均值绝对误差约 `0.00162`、最大绝对误差约 `0.03125`，属于 GPU/BF16 数值路径差异；默认仍优先使用与训练完全一致的预计算特征。
+仅在 Panda2018 已处于 hardware/`--enable-motion` 后，物理执行需二次显式确认：
+
+```bash
+python3 -m jetson.vla_client --cameras --hardware --motion --steps 1 \
+  --instruction "Hold position"
+```
+
+即使 Panda2018 是 hardware 模式，Jetson 未传 `--motion` 时也只调用 `/validate`。
+
+单机完整 mock 测试可分别启动三个进程，或使用 `--local` 连接本机端口 8000 和 9000：
+
+```bash
+# 终端 1
+python3 -m server.inference_server
+# 终端 2
+python3 -m robot.robot_server --mode mock
+# 终端 3
+python3 -m jetson.vla_client --local --steps 3
+```
+
+## VLA 协议与模型
+
+Jetson 继续向 `POST /infer` 发送 `id`、`instruction`、7 关节 `q`、三视角 Base64 JPEG、`camera_metadata` 和两帧 `image_history`。服务返回 1 到 64 个 `joint_delta_rad` 动作以及 `horizon`、`action_interval_s`、`joint_order` 和模型模式。Jetson 校验请求 ID、动作维度、有限值、单关节增量、观察时效和模型动作间隔。
+
+A028-K4 的语言、视觉、归一化和检查点约束仍由 `server/vla_model.py` 与 `server/preprocessing.py` 实现；本次重构没有替换模型实现。`config/model.yaml` 默认的 mock 模式不加载 GPU 权重，`rdt` 模式只接受已验证的 ManiWays 专用 runtime。

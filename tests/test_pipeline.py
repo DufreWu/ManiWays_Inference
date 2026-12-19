@@ -1,14 +1,23 @@
 import base64
+from http.server import HTTPServer
 import json
+from pathlib import Path
 import subprocess
+import threading
 import time
 import unittest
+from urllib.request import Request, urlopen
 
 import cv2
 import numpy as np
 
 from common import ROOT, config
 from jetson.action_buffer import ActionBuffer
+from jetson.camera_capture import Cameras
+from jetson.observation_manager import observe
+from jetson.robot_client import RobotClient
+from robot.robot_server import RobotBackend, create_server as create_robot_server
+from server.inference_server import Handler as InferenceHandler
 from server.preprocessing import preprocess
 from server.vla_model import (
     CheckpointContract,
@@ -41,6 +50,7 @@ class Pipeline(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ActionBuffer(reply, "a", time.monotonic(), cfg)
         reply["actions"] = [[0.0] * 7] * 64
+        reply["action_interval_s"] = cfg["model_action_interval_s"]
         self.assertEqual(len(ActionBuffer(reply, "a", time.monotonic(), cfg).queue), 64)
 
     def test_mock_model(self):
@@ -67,6 +77,8 @@ class Pipeline(unittest.TestCase):
 
     def test_checkpoint_contract(self):
         model_cfg = config("model")
+        if not Path(model_cfg["checkpoint_path"]).is_dir():
+            self.skipTest("RTX checkpoint is not mounted in this environment")
         contract = CheckpointContract(model_cfg["checkpoint_path"])
         self.assertEqual(contract.horizon, 64)
         self.assertEqual(contract.control_frequency_hz, 20.0)
@@ -81,6 +93,8 @@ class Pipeline(unittest.TestCase):
 
     def test_precomputed_language_contract(self):
         cfg = config("model")
+        if not Path(cfg["checkpoint_path"]).is_dir():
+            self.skipTest("RTX checkpoint is not mounted in this environment")
         contract = CheckpointContract(cfg["checkpoint_path"])
         embedder = LanguageEmbedder(
             contract, cfg["language"], contract.root, cfg["device"], cfg["dtype"]
@@ -97,6 +111,8 @@ class Pipeline(unittest.TestCase):
     def test_rdt_rejects_missing_verified_runtime(self):
         cfg = config("model")
         cfg["mode"] = "rdt"
+        if not Path(cfg["checkpoint_path"]).is_dir():
+            self.skipTest("RTX checkpoint is not mounted in this environment")
         with self.assertRaises(ModelConfigurationError) as error:
             ManiWaysRDTModel(cfg)
         self.assertIn("verified ManiWays-specific runtime", str(error.exception))
@@ -104,10 +120,69 @@ class Pipeline(unittest.TestCase):
 
     def test_controller(self):
         cfg = config("robot")
-        args = [ROOT / "build/franka_controller", "sim", "-", "0.5", "0.01",
+        executable = ROOT / "build" / "franka_controller"
+        self.assertTrue(executable.exists(), "build the C++ target before running tests")
+        args = [executable, "sim", "-", str(cfg["trajectory_duration_s"]),
+                str(cfg["max_delta_rad"]),
                 *map(str, cfg["sim_min"] + cfg["sim_max"])]
         result = subprocess.run(args, text=True, capture_output=True,
             input="state\nmove 0.005 0 0 0 0 0 0\nstate\nmove 1 0 0 0 0 0 0\n")
         self.assertEqual(float(result.stdout.splitlines()[2].split()[0]), 0.005)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("limit violation", result.stderr)
+
+    def test_robot_http_modes_and_validation(self):
+        cfg = config("robot")
+        backend = RobotBackend("mock", cfg)
+        server = create_robot_server("127.0.0.1", 0, backend)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = RobotClient("127.0.0.1", server.server_port)
+            self.assertEqual(client.status()["mode"], "mock")
+            initial = client.state()["q"]
+            action = [0.005, 0, 0, 0, 0, 0, 0]
+            checked = client.validate(action, cfg["trajectory_duration_s"])
+            self.assertTrue(checked["valid"])
+            result = client.execute(action, cfg["trajectory_duration_s"], initial)
+            self.assertTrue(result["executed"])
+            self.assertAlmostEqual(client.state()["q"][0], initial[0] + action[0])
+        finally:
+            server.shutdown()
+            server.server_close()
+            backend.close()
+
+    def test_distributed_mock_pipeline(self):
+        robot_cfg = config("robot")
+        robot_backend = RobotBackend("mock", robot_cfg)
+        robot_server = create_robot_server("127.0.0.1", 0, robot_backend)
+        inference_server = HTTPServer(("127.0.0.1", 0), InferenceHandler)
+        inference_server.model = create_model({"mode": "mock"})
+        threads = [threading.Thread(target=s.serve_forever, daemon=True)
+                   for s in (robot_server, inference_server)]
+        for thread in threads:
+            thread.start()
+        try:
+            robot = RobotClient("127.0.0.1", robot_server.server_port)
+            cameras = Cameras(config("camera"), False)
+            started, observation = observe(cameras, robot, "Hold position")
+            images = observation["images"]
+            observation["image_history"] = [images, images]
+            request = Request(
+                f"http://127.0.0.1:{inference_server.server_port}/infer",
+                json.dumps(observation).encode(),
+                {"Content-Type": "application/json"},
+            )
+            with urlopen(request, timeout=2) as response:
+                reply = json.loads(response.read())
+            action = ActionBuffer(reply, observation["id"], started, robot_cfg).pop()
+            result = robot.execute(action, robot_cfg["trajectory_duration_s"],
+                                   observation["q"])
+            self.assertTrue(result["executed"])
+            self.assertEqual(reply["model_mode"], "mock")
+        finally:
+            for server in (robot_server, inference_server):
+                server.shutdown()
+                server.server_close()
+            robot_backend.close()
+            cameras.close()

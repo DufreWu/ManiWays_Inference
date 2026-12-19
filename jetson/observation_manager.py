@@ -4,12 +4,11 @@ import uuid
 from common import joints
 
 
-def observe(cameras, controller, instruction, *, image_history=None, gripper_position_m=None):
+def observe(cameras, robot, instruction, *, image_history=None, gripper_position_m=None):
     started = time.monotonic()
     images = cameras.capture()
-    controller.stdin.write("state\n")
-    controller.stdin.flush()
-    q = joints(list(map(float, controller.stdout.readline().split())))
+    state = robot.state()
+    q = joints(state["q"])
     return started, dict(
         id=uuid.uuid4().hex,
         instruction=instruction,

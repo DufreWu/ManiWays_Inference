@@ -33,7 +33,7 @@ void execute(franka::Robot& robot, const Limits& limits, Q observed, Q step) {
 #endif
 
 int main(int argc, char** argv) try {
-    if (argc != 19) throw std::runtime_error("launch via jetson.vla_client");
+    if (argc != 19) throw std::runtime_error("launch via robot.robot_server");
     Limits limits{};
     limits.duration = std::stod(argv[3]);
     limits.delta = std::stod(argv[4]);

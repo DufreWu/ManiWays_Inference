@@ -1,0 +1,260 @@
+"""Panda2018 robot service. Physical motion is disabled unless explicitly enabled."""
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+from pathlib import Path
+import subprocess
+import threading
+import time
+
+from common import ROOT, config, joints
+
+
+MODES = ("mock", "read-only", "dry-run", "hardware")
+
+
+class SafetyError(ValueError):
+    pass
+
+
+def validate_limits(q, action, duration, cfg, *, hardware=False):
+    q = joints(q)
+    action = joints(action)
+    low_key = "hardware_min" if hardware else "sim_min"
+    high_key = "hardware_max" if hardware else "sim_max"
+    low, high = joints(cfg[low_key]), joints(cfg[high_key])
+    minimum = float(cfg["trajectory_duration_min_s"])
+    maximum = float(cfg["trajectory_duration_max_s"])
+    if not math.isfinite(duration) or not minimum <= duration <= maximum:
+        raise SafetyError(f"trajectory duration must be between {minimum} and {maximum} s")
+    cap = float(cfg["max_delta_rad"])
+    if not 0 < cap <= float(cfg["max_safe_delta_rad"]):
+        raise SafetyError("invalid configured delta cap")
+    target = []
+    for index, (start, delta, lo, hi) in enumerate(zip(q, action, low, high), 1):
+        if not lo < hi or not lo <= start <= hi:
+            raise SafetyError(f"joint {index} state is outside configured limits")
+        if abs(delta) > cap:
+            raise SafetyError(f"joint {index} action exceeds {cap} rad")
+        if not lo <= start + delta <= hi:
+            raise SafetyError(f"joint {index} target is outside configured limits")
+        target.append(start + delta)
+    return target
+
+
+class ControllerBridge:
+    """Line protocol bridge to the existing C++ controller."""
+
+    def __init__(self, executable, robot_ip, cfg):
+        command = [str(executable), "hardware", robot_ip,
+                   str(cfg["trajectory_duration_s"]), str(cfg["max_delta_rad"])]
+        command.extend(map(str, cfg["hardware_min"] + cfg["hardware_max"]))
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+
+    def _request(self, command):
+        if self.process.poll() is not None:
+            raise RuntimeError("controller exited: " + self.process.stderr.read().strip())
+        self.process.stdin.write(command + "\n")
+        self.process.stdin.flush()
+        line = self.process.stdout.readline().strip()
+        if not line:
+            raise RuntimeError("controller closed unexpectedly")
+        return line
+
+    def state(self):
+        return joints(list(map(float, self._request("state").split())))
+
+    def move(self, action, _duration):
+        line = self._request("move " + " ".join(map(str, action)))
+        if line != "done":
+            raise RuntimeError(f"controller rejected action: {line}")
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+
+
+class RobotBackend:
+    def __init__(self, mode, cfg, *, executable=None, robot_ip=None, enable_motion=False):
+        if mode not in MODES:
+            raise ValueError(f"unsupported mode {mode!r}")
+        if mode == "hardware" and not enable_motion:
+            raise ValueError("hardware mode requires --enable-motion")
+        if mode == "read-only" and not executable:
+            raise ValueError("read-only mode requires --controller")
+        self.mode = mode
+        self.cfg = cfg
+        self.enable_motion = enable_motion
+        self.q = list(cfg.get("initial_q", [0.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0]))
+        joints(self.q)
+        self.lock = threading.Lock()
+        self.controller = None
+        if mode in ("read-only", "hardware"):
+            self.controller = ControllerBridge(Path(executable), robot_ip, cfg)
+            self.q = self.controller.state()
+        self.started_at = time.time()
+        self.actions_executed = 0
+        self.last_action_at = None
+
+    def close(self):
+        if self.controller:
+            self.controller.close()
+
+    def state(self):
+        with self.lock:
+            if self.controller:
+                self.q = self.controller.state()
+            return {
+                "q": list(self.q),
+                "mode": self.mode,
+                "motion_enabled": self.mode == "hardware" and self.enable_motion,
+                "timestamp": time.time(),
+            }
+
+    def status(self):
+        with self.lock:
+            controller_status = "not-running"
+            if self.controller:
+                controller_status = "running" if self.controller.process.poll() is None else "failed"
+            return {
+                "mode": self.mode,
+                "motion_enabled": self.mode == "hardware" and self.enable_motion,
+                "controller_status": controller_status,
+                "actions_executed": self.actions_executed,
+                "last_action_at": self.last_action_at,
+                "uptime_s": time.time() - self.started_at,
+            }
+
+    def validate(self, action, duration):
+        with self.lock:
+            hardware = self.mode in ("read-only", "hardware")
+            if hardware and duration != float(self.cfg["trajectory_duration_s"]):
+                raise SafetyError("hardware controller duration is fixed at trajectory_duration_s")
+            if self.controller:
+                self.q = self.controller.state()
+            target = validate_limits(self.q, action, duration, self.cfg, hardware=hardware)
+            return {"valid": True, "target_q": target, "duration_s": duration}
+
+    def execute(self, action, duration, expected_q=None):
+        with self.lock:
+            hardware = self.mode in ("read-only", "hardware")
+            if hardware and duration != float(self.cfg["trajectory_duration_s"]):
+                raise SafetyError("hardware controller duration is fixed at trajectory_duration_s")
+            if self.controller:
+                self.q = self.controller.state()
+            if expected_q is not None:
+                if any(abs(a - b) > float(self.cfg["expected_state_tolerance_rad"])
+                       for a, b in zip(self.q, joints(expected_q))):
+                    raise SafetyError("robot state changed since the observation")
+            target = validate_limits(self.q, action, duration, self.cfg, hardware=hardware)
+            if self.mode in ("read-only", "dry-run"):
+                return {"executed": False, "valid": True, "q": list(self.q),
+                        "target_q": target, "mode": self.mode}
+            if self.mode == "hardware":
+                self.controller.move(action, duration)
+                self.q = self.controller.state()
+            else:
+                self.q = target
+            self.actions_executed += 1
+            self.last_action_at = time.time()
+            return {"executed": True, "valid": True, "q": list(self.q),
+                    "target_q": target, "mode": self.mode}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _json(self, status, payload):
+        data = json.dumps(payload, allow_nan=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self):
+        size = int(self.headers.get("Content-Length", 0))
+        if not 0 < size <= 4096:
+            raise ValueError("request body must contain at most 4096 bytes")
+        return json.loads(self.rfile.read(size))
+
+    def _action(self, body):
+        action = body.get("action", body.get("delta"))
+        duration = float(body.get("duration_s", body.get("duration")))
+        return joints(action), duration
+
+    def do_GET(self):
+        if self.path == "/state":
+            return self._json(200, self.server.backend.state())
+        if self.path in ("/status", "/health"):
+            return self._json(200, self.server.backend.status())
+        self._json(404, {"error": "unknown endpoint"})
+
+    def do_POST(self):
+        try:
+            body = self._body()
+            if self.path == "/validate":
+                action, duration = self._action(body)
+                return self._json(200, self.server.backend.validate(action, duration))
+            if self.path in ("/action", "/move"):
+                action, duration = self._action(body)
+                return self._json(200, self.server.backend.execute(
+                    action, duration, body.get("expected_q")))
+            self._json(404, {"error": "unknown endpoint"})
+        except SafetyError as exc:
+            self._json(422, {"error": str(exc)})
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            self._json(400, {"error": str(exc)})
+        except Exception as exc:
+            self._json(500, {"error": str(exc)})
+
+    def log_message(self, fmt, *args):
+        print(f"robot {self.address_string()} - {fmt % args}", flush=True)
+
+
+def create_server(host, port, backend):
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    server.backend = backend
+    return server
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Panda2018 ManiWays robot server")
+    parser.add_argument("--mode", choices=MODES, default="mock")
+    parser.add_argument("--bind")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--controller", type=Path,
+                        default=ROOT / "build" / "franka_controller")
+    parser.add_argument("--enable-motion", action="store_true")
+    args = parser.parse_args()
+    net, cfg = config("network"), config("robot")
+    if args.mode in ("read-only", "hardware") and not args.controller.exists():
+        parser.error("controller executable not found; build robot/franka_controller")
+    if args.mode in ("read-only", "hardware") and (
+        cfg["hardware_min"] is None or cfg["hardware_max"] is None
+    ):
+        parser.error("hardware_min and hardware_max must be configured for hardware access")
+    backend = RobotBackend(
+        args.mode, cfg,
+        executable=args.controller if args.mode in ("read-only", "hardware") else None,
+        robot_ip=net["robot_ip"], enable_motion=args.enable_motion,
+    )
+    try:
+        with create_server(args.bind or net["robot_server_bind"],
+                           args.port or net["robot_server_port"], backend) as server:
+            print(f"robot server mode={args.mode} on port={server.server_port}", flush=True)
+            server.serve_forever()
+    finally:
+        backend.close()
+
+
+if __name__ == "__main__":
+    main()
