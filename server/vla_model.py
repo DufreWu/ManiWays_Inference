@@ -274,7 +274,7 @@ class VLAModel:
         image_history=None,
         gripper_position_m=None,
     ):
-        return [[0.0] * 7]
+        return [[0.005, 0, 0, 0, 0, 0, 0]]
 
 
 class ManiWaysRDTModel:
