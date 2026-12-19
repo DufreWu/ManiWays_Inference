@@ -37,6 +37,8 @@ def status_and_state(client, cfg):
     mode = status["mode"]
     if mode in ("read-only", "hardware") and status.get("controller_status") != "running":
         raise MotionTestError("libfranka controller is not running")
+    if not isinstance(state.get("state_id"), str) or not state["state_id"]:
+        raise MotionTestError("robot state is missing state_id")
     return status, state, q
 
 
@@ -78,14 +80,24 @@ def run_motion_test(client, cfg, *, joint, displacement, duration, execute):
     action = [0.0] * 7
     action[joint - 1] = displacement
     hardware = mode in ("read-only", "hardware")
-    # Perform the same local checks as Panda2018 before any network action.
-    target = validate_limits(q, action, duration, cfg, hardware=hardware)
-    validated = client.validate(action, duration)
+    # The local calculation is a proposal. The server's target is authoritative
+    # and must be calculated from the exact state_id returned by GET /state.
+    proposal = validate_limits(q, action, duration, cfg, hardware=hardware)
+    validated = client.validate(action, duration, q, state["state_id"])
     if not validated.get("valid"):
         raise MotionTestError("robot server rejected the proposed action")
-    server_target = joints(validated.get("target_q"))
-    if any(abs(a - b) > 1e-12 for a, b in zip(target, server_target)):
-        raise MotionTestError("local and robot-server targets disagree")
+    if validated.get("state_id") != state["state_id"]:
+        raise MotionTestError("robot server validated a different state snapshot")
+    authoritative_q = joints(validated.get("state_q"))
+    target = joints(validated.get("target_q"))
+    tolerance = float(cfg["expected_state_tolerance_rad"])
+    if any(abs(a - b) > tolerance for a, b in zip(q, authoritative_q)):
+        raise MotionTestError("state snapshot returned by validation changed unexpectedly")
+    expected_target = [value + delta for value, delta in zip(authoritative_q, action)]
+    if any(abs(a - b) > 1e-12 for a, b in zip(target, expected_target)):
+        raise MotionTestError("robot server target is inconsistent with its state snapshot")
+    if any(abs(a - b) > tolerance for a, b in zip(proposal, target)):
+        raise MotionTestError("proposal differs from authoritative validated target")
 
     print_plan(q, target, action, joint, duration, mode)
     if not execute:
@@ -102,28 +114,6 @@ def run_motion_test(client, cfg, *, joint, displacement, duration, execute):
     elif mode != "mock":
         raise MotionTestError(f"unsupported robot mode {mode!r}")
 
-    # Refresh the actual state and proposal immediately before operator approval.
-    # The server receives this exact state as expected_q and rejects drift.
-    status_before, state_before, command_q = status_and_state(client, cfg)
-    if status_before.get("mode") != mode:
-        raise MotionTestError("robot mode changed before execution")
-    if mode == "hardware" and not (
-        status_before.get("motion_enabled") and state_before.get("motion_enabled")
-    ):
-        raise MotionTestError("physical motion permission changed before execution")
-    current_target = validate_limits(
-        command_q, action, duration, cfg, hardware=mode in ("read-only", "hardware")
-    )
-    current_validation = client.validate(action, duration)
-    if not current_validation.get("valid"):
-        raise MotionTestError("robot server rejected the refreshed action")
-    current_server_target = joints(current_validation.get("target_q"))
-    if any(abs(a - b) > 1e-12 for a, b in zip(current_target, current_server_target)):
-        raise MotionTestError("refreshed local and robot-server targets disagree")
-    print("\nRefreshed immediately before operator confirmation:")
-    print_plan(command_q, current_target, action, joint, duration, mode)
-    print(f"Motion permission reported by server: {bool(status_before.get('motion_enabled'))}")
-
     warning = ("PHYSICAL MOTION" if mode == "hardware" else "mock state update")
     print(f"\nWARNING: --execute requests {warning} on J{joint} by {displacement:+.6f} rad.")
     print("Verify the workspace, brakes, collision conditions, and operator position.")
@@ -133,8 +123,33 @@ def run_motion_test(client, cfg, *, joint, displacement, duration, execute):
         confirmation = ""
     if confirmation != "EXECUTE":
         print("Cancelled: no /action request was sent.")
-        return {"executed": False, "cancelled": True, "before_q": command_q,
-                "target_q": current_target, "after_q": None, "mode": mode}
+        return {"executed": False, "cancelled": True, "before_q": q,
+                "target_q": target, "after_q": None, "mode": mode}
+
+    # Confirmation approves the displacement, not a stale absolute target.
+    # Re-read mode, permission, freshness and one new state snapshot now, then
+    # validate the action from that exact snapshot before the /action request.
+    status_before, state_before, command_q = status_and_state(client, cfg)
+    if status_before.get("mode") != mode:
+        raise MotionTestError("robot mode changed after operator confirmation")
+    if mode == "hardware" and not (
+        status_before.get("motion_enabled") and state_before.get("motion_enabled")
+    ):
+        raise MotionTestError("physical motion permission changed after operator confirmation")
+    current_validation = client.validate(
+        action, duration, command_q, state_before["state_id"]
+    )
+    if not current_validation.get("valid"):
+        raise MotionTestError("robot server rejected the post-confirmation action")
+    if current_validation.get("state_id") != state_before["state_id"]:
+        raise MotionTestError("robot server validated a different post-confirmation state")
+    validated_q = joints(current_validation.get("state_q"))
+    current_target = joints(current_validation.get("target_q"))
+    if any(abs(a - b) > 1e-12 for a, b in
+           zip(current_target, [value + delta for value, delta in zip(validated_q, action)])):
+        raise MotionTestError("post-confirmation target is inconsistent with state snapshot")
+    print("\nPost-confirmation authoritative target:")
+    print_plan(validated_q, current_target, action, joint, duration, mode)
 
     result = client.execute(action, duration, command_q)
     if not result.get("executed"):

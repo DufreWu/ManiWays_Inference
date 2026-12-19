@@ -71,7 +71,9 @@ def main():
             dry_run = args.dry_run or status["mode"] in ("dry-run", "read-only")
             dry_run = dry_run or (status["mode"] == "hardware" and not args.motion)
             if dry_run:
-                result = robot_client.validate(delta, duration)
+                result = robot_client.validate(
+                    delta, duration, obs["q"], obs["robot_state_id"]
+                )
             else:
                 result = robot_client.execute(delta, duration, obs["q"])
             print(status["mode"], obs["id"], "q", obs["q"], "delta", delta,

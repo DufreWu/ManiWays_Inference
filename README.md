@@ -103,7 +103,7 @@ C++ 继续保留以下检查：
 
 - `GET /state`：返回 `q`、服务器模式、时间戳和运动使能状态。
 - `GET /status` 或 `/health`：返回控制器状态、已执行动作数和运行时间。
-- `POST /validate`：检查 `action` 和 `duration_s`，不运动。
+- `POST /validate`：检查 `action`、`duration_s`、`expected_q` 和 `state_id`，不运动。目标关节始终从指定快照计算，并返回权威 `target_q`。
 - `POST /action`（兼容 `/move`）：执行或模拟动作。`read-only`/`dry-run` 只返回校验结果。
 
 动作 JSON 示例：
@@ -113,6 +113,17 @@ C++ 继续保留以下检查：
   "action": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
   "duration_s": 0.5,
   "expected_q": [0.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0]
+}
+```
+
+`POST /validate` 还必须包含由 `GET /state` 返回的 `state_id`，例如：
+
+```json
+{
+  "action": [0.001, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+  "duration_s": 0.5,
+  "expected_q": [0.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0],
+  "state_id": "42"
 }
 ```
 
@@ -268,6 +279,6 @@ python3 -m robot.robot_server --mode hardware --enable-motion
 python3 -m robot.motion_test --joint 1 --displacement 0.001 --duration 0.5 --execute
 ```
 
-程序会再次读取状态，并检查服务器必须为 hardware、Panda2018 必须返回 `motion_enabled: true`。操作员必须在终端准确输入 `EXECUTE`；输入为空、其他文本、EOF 或取消均不会发送 `/action`。服务端仍通过 `expected_q` 拒绝观测与命令之间变化过大的状态，并保留原有 C++ 关节范围、增量、轨迹、位置偏差及 libfranka 实时控制检查。
+程序会再次读取状态，并检查服务器必须为 hardware、Panda2018 必须返回 `motion_enabled: true`。客户端不再对两个不同机器人采样的 target 使用固定误差比较；验证请求携带同一次 `/state` 的 `q` 和 `state_id`，Robot Server 从该缓存快照计算权威目标。操作员确认后，脚本立即再次获取状态快照，检查新鲜度、模式和运动许可，按新快照重新验证，再发送 `/action`。操作员必须在终端准确输入 `EXECUTE`；输入为空、其他文本、EOF 或取消均不会发送 `/action`。服务端仍通过 `expected_q` 拒绝观测与命令之间变化过大的状态，并保留原有 C++ 关节范围、增量、轨迹、位置偏差及 libfranka 实时控制检查。
 
 运动结束后脚本再次读取实际状态，逐关节打印执行前、目标和执行后位置，并要求最大位置误差不超过 `expected_state_tolerance_rad`。`mock` 和 `dry-run` 服务器也不能自动产生真实运动；自动化测试只运行默认 dry-run 路径。

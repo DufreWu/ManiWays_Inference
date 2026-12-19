@@ -144,9 +144,12 @@ class Pipeline(unittest.TestCase):
         try:
             client = RobotClient("127.0.0.1", server.server_port)
             self.assertEqual(client.status()["mode"], "mock")
-            initial = client.state()["q"]
+            state = client.state()
+            initial = state["q"]
             action = [0.005, 0, 0, 0, 0, 0, 0]
-            checked = client.validate(action, cfg["trajectory_duration_s"])
+            checked = client.validate(
+                action, cfg["trajectory_duration_s"], initial, state["state_id"]
+            )
             self.assertTrue(checked["valid"])
             result = client.execute(action, cfg["trajectory_duration_s"], initial)
             self.assertTrue(result["executed"])
@@ -208,6 +211,41 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(client.state()["q"], before)
             self.assertAlmostEqual(result["target_q"][1], before[1] + 0.002)
             self.assertEqual(client.status()["actions_executed"], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            backend.close()
+
+    def test_validation_uses_issued_state_snapshot_when_measurements_drift(self):
+        cfg = config("robot")
+
+        class DriftingStateBackend(RobotBackend):
+            def state(self):
+                # Simulate small measurement variation between consecutive FCI reads.
+                with self.lock:
+                    self.q[2] += 0.0001
+                    return self._remember_state(self.q)
+
+        backend = DriftingStateBackend("mock", cfg)
+        server = create_robot_server("127.0.0.1", 0, backend)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = RobotClient("127.0.0.1", server.server_port)
+            first = client.state()
+            second = client.state()
+            difference = second["q"][2] - first["q"][2]
+            self.assertGreater(difference, 0)
+            self.assertLess(difference, cfg["expected_state_tolerance_rad"])
+            action = [0.002, 0, 0, 0, 0, 0, 0]
+            validated = client.validate(
+                action, cfg["trajectory_duration_s"], first["q"], first["state_id"]
+            )
+            expected = [q + delta for q, delta in zip(first["q"], action)]
+            self.assertEqual(validated["state_id"], first["state_id"])
+            np.testing.assert_allclose(validated["state_q"], first["q"], rtol=0, atol=0)
+            np.testing.assert_allclose(validated["target_q"], expected, rtol=0, atol=1e-15)
+            self.assertNotEqual(validated["state_q"][2], second["q"][2])
         finally:
             server.shutdown()
             server.server_close()

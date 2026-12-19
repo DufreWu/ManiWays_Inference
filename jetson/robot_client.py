@@ -37,10 +37,13 @@ class RobotClient:
     def status(self):
         return self._request("GET", "/status")
 
-    def validate(self, action, duration_s):
-        return self._request("POST", "/validate", {
-            "action": list(action), "duration_s": float(duration_s),
-        })
+    def validate(self, action, duration_s, expected_q=None, state_id=None):
+        payload = {"action": list(action), "duration_s": float(duration_s)}
+        if expected_q is not None:
+            payload["expected_q"] = list(expected_q)
+        if state_id is not None:
+            payload["state_id"] = state_id
+        return self._request("POST", "/validate", payload)
 
     def execute(self, action, duration_s, expected_q=None):
         payload = {"action": list(action), "duration_s": float(duration_s)}

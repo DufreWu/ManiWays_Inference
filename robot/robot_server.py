@@ -1,6 +1,7 @@
 """Panda2018 robot service. Physical motion is disabled unless explicitly enabled."""
 
 import argparse
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -104,21 +105,51 @@ class RobotBackend:
         self.started_at = time.time()
         self.actions_executed = 0
         self.last_action_at = None
+        self._state_sequence = 0
+        self._state_snapshots = OrderedDict()
 
     def close(self):
         if self.controller:
             self.controller.close()
 
+    def _remember_state(self, q):
+        self._state_sequence += 1
+        state_id = str(self._state_sequence)
+        snapshot = {
+            "q": list(q),
+            "mode": self.mode,
+            "motion_enabled": self.mode == "hardware" and self.enable_motion,
+            "timestamp": time.time(),
+            "state_id": state_id,
+        }
+        self._state_snapshots[state_id] = snapshot
+        while len(self._state_snapshots) > 64:
+            self._state_snapshots.popitem(last=False)
+        return dict(snapshot)
+
+    def _snapshot(self, state_id, expected_q):
+        snapshot = self._state_snapshots.get(str(state_id))
+        if snapshot is None:
+            raise SafetyError("unknown or expired robot state snapshot")
+        if expected_q is not None:
+            expected = joints(expected_q)
+            tolerance = float(self.cfg["expected_state_tolerance_rad"])
+            if any(abs(a - b) > tolerance for a, b in zip(snapshot["q"], expected)):
+                raise SafetyError("expected_q disagrees with the selected state snapshot")
+        age = time.time() - float(snapshot["timestamp"])
+        if age < 0 or age > float(self.cfg["max_age_s"]):
+            raise SafetyError("robot state snapshot is stale")
+        if snapshot["mode"] != self.mode or snapshot["motion_enabled"] != (
+            self.mode == "hardware" and self.enable_motion
+        ):
+            raise SafetyError("robot mode or motion permission changed")
+        return snapshot
+
     def state(self):
         with self.lock:
             if self.controller:
                 self.q = self.controller.state()
-            return {
-                "q": list(self.q),
-                "mode": self.mode,
-                "motion_enabled": self.mode == "hardware" and self.enable_motion,
-                "timestamp": time.time(),
-            }
+            return self._remember_state(self.q)
 
     def status(self):
         with self.lock:
@@ -134,15 +165,23 @@ class RobotBackend:
                 "uptime_s": time.time() - self.started_at,
             }
 
-    def validate(self, action, duration):
+    def validate(self, action, duration, expected_q=None, state_id=None):
         with self.lock:
             hardware = self.mode in ("read-only", "hardware")
             if hardware and duration != float(self.cfg["trajectory_duration_s"]):
                 raise SafetyError("hardware controller duration is fixed at trajectory_duration_s")
-            if self.controller:
-                self.q = self.controller.state()
-            target = validate_limits(self.q, action, duration, self.cfg, hardware=hardware)
-            return {"valid": True, "target_q": target, "duration_s": duration}
+            if state_id is None:
+                if expected_q is None:
+                    raise SafetyError("validation requires expected_q and state_id")
+                raise SafetyError("validation requires a robot state_id")
+            if expected_q is None:
+                raise SafetyError("validation requires expected_q")
+            snapshot = self._snapshot(state_id, expected_q)
+            target = validate_limits(snapshot["q"], action, duration,
+                                     self.cfg, hardware=hardware)
+            return {"valid": True, "target_q": target, "duration_s": duration,
+                    "state_id": snapshot["state_id"], "state_q": list(snapshot["q"]),
+                    "state_timestamp": snapshot["timestamp"]}
 
     def execute(self, action, duration, expected_q=None):
         with self.lock:
@@ -202,7 +241,8 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             if self.path == "/validate":
                 action, duration = self._action(body)
-                return self._json(200, self.server.backend.validate(action, duration))
+                return self._json(200, self.server.backend.validate(
+                    action, duration, body.get("expected_q"), body.get("state_id")))
             if self.path in ("/action", "/move"):
                 action, duration = self._action(body)
                 return self._json(200, self.server.backend.execute(
