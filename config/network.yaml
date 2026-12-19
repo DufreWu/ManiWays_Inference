@@ -1,7 +1,14 @@
-jetson_ip: 192.168.50.72    # LAN, for reference
-server_ip: 192.168.50.57  # RTX 3090
-bind: 0.0.0.0
+# RTX 3090
+server_ip: 192.168.50.57
 port: 8000
-timeout_s: 2
-server_ssh_user: tiers
-model_path: /home/tiers/models/rdt/A028-K4
+
+# Jetson
+jetson_ip: 192.168.50.72
+jetson_fci_ip: 192.168.8.103
+
+# External robot control PC
+robot_server_ip: 192.168.8.101
+robot_server_port: 9000
+
+# Franka Control Box
+robot_ip: 172.16.0.50

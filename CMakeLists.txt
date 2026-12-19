@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(vla_franka LANGUAGES CXX)
-option(WITH_FRANKA "Enable hardware control" OFF)
+option(WITH_FRANKA "Enable hardware control" ON)
 add_executable(franka_controller jetson/franka_controller.cpp
     jetson/safety_monitor.cpp jetson/trajectory_generator.cpp)
 target_compile_features(franka_controller PRIVATE cxx_std_17)
@@ -8,4 +8,8 @@ if(WITH_FRANKA)
     find_package(Franka REQUIRED)
     target_compile_definitions(franka_controller PRIVATE WITH_FRANKA)
     target_link_libraries(franka_controller PRIVATE Franka::Franka)
+
+    add_executable(read_robot jetson/read_robot.cpp)
+    target_compile_features(read_robot PRIVATE cxx_std_17)
+    target_link_libraries(read_robot PRIVATE Franka::Franka)
 endif()
