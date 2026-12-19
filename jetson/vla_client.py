@@ -1,4 +1,5 @@
 import argparse
+from collections import deque
 from contextlib import closing
 import json
 import subprocess
@@ -25,6 +26,7 @@ def main():
     url = f"http://{host}:{net['port']}/infer"
     http = build_opener(ProxyHandler({}))
     mode = "hardware" if args.hardware else "sim"
+    image_history = deque(maxlen=2)
     command = [ROOT / "build/franka_controller", mode, robot["robot_ip"],
                str(robot["step_s"]), str(robot["max_delta_rad"])]
     for suffix in ("_min", "_max"):
@@ -33,7 +35,15 @@ def main():
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as controller:
         for _ in range(args.steps):
-            started, obs = observe(cameras, controller, args.instruction)
+            started, obs = observe(
+                cameras, controller, args.instruction,
+                gripper_position_m=robot.get("gripper_position_m"),
+            )
+            image_history.append(obs["images"])
+            if len(image_history) == 1:
+                obs["image_history"] = [obs["images"], obs["images"]]
+            else:
+                obs["image_history"] = list(image_history)
             request = Request(url, json.dumps(obs).encode(), {"Content-Type": "application/json"})
             with http.open(request, timeout=net["timeout_s"]) as response:
                 reply = json.loads(response.read(65536))

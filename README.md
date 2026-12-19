@@ -97,3 +97,18 @@ python3 -m jetson.vla_client --hardware --cameras --steps 1
 
 每轮代码先对三台相机调用 `grab()`，再读取各自左目 `VIEW.LEFT` 图像。发给模型前图像统一转换为 RGB，随后才编码为 JPEG。
 请求额外包含 `camera_metadata`，每个视角分别记录 `serial_number`、ZED SDK 提供的 `timestamp_ns`，以及左右目内参、畸变参数和双目变换矩阵。三路 timestamp 来自各自相机时钟；当前不是硬件触发同步，分析跨相机时序时需检查其时钟来源和偏差。
+
+## Language Embedding
+
+A028-K4 的训练配置使用 `google/t5-v1_1-xxl`：预计算特征维度为 4096，模型最大语言条件长度为 1024，训练时启用 `precomp_lang_embed: true`。`data_contract/language.pt` 包含版本、模型名、指令、`(21, 4096)` 的 `bfloat16` embeddings，以及 `(1, 4096)` 的空指令 embeddings；该文件没有显式保存 attention mask，因此预计算模式按有效序列长度重建全 `True` 的 mask。
+
+训练指令为：`Pick up the cube, move it to the green airborne target, and hold it still.`。
+
+`config/model.yaml` 支持两种模式：
+
+- `language.mode: precomputed`：默认，与训练配置一致；只接受 `language.pt` 中的指令，不加载 T5 模型。
+- `language.mode: online`：从本地 `google/t5-v1_1-xxl` tokenizer/encoder 实时编码，最大输入长度 1024，输出与 tokenizer mask 同步传入模型。
+
+模型统一保存在 `/home/tiers/models/rdt/encoders/t5-v1_1-xxl`，始终使用 `local_files_only: true`，推理不会隐式访问 Hugging Face。两种模式均校验特征维度 4096、最大序列长度 1024、attention mask 和 `bfloat16` dtype；校验失败会中止启动或明确返回推理错误。
+
+已在 GPU 1 上离线验证训练指令：tokenizer 输出 `(1, 21)`、有效 mask 长度 21；T5 Encoder 输出 `(1, 21, 4096)`、`torch.bfloat16`。在线特征与 `language.pt` 的均值绝对误差约 `0.00162`、最大绝对误差约 `0.03125`，属于 GPU/BF16 数值路径差异；默认仍优先使用与训练完全一致的预计算特征。

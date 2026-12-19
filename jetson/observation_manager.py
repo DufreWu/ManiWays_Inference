@@ -4,7 +4,7 @@ import uuid
 from common import joints
 
 
-def observe(cameras, controller, instruction):
+def observe(cameras, controller, instruction, *, image_history=None, gripper_position_m=None):
     started = time.monotonic()
     images = cameras.capture()
     controller.stdin.write("state\n")
@@ -16,4 +16,6 @@ def observe(cameras, controller, instruction):
         images=images,
         q=q,
         camera_metadata=cameras.last_capture_metadata,
+        image_history=list(image_history) if image_history is not None else None,
+        gripper_position_m=gripper_position_m,
     )

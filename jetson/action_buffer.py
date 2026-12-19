@@ -9,7 +9,7 @@ class ActionBuffer:
         if reply["id"] != request_id or reply["type"] != "joint_delta_rad":
             raise ValueError("unexpected response")
         actions = reply["actions"]
-        if not isinstance(actions, list) or not 1 <= len(actions) <= 32:
+        if not isinstance(actions, list) or not 1 <= len(actions) <= 64:
             raise ValueError("invalid action count")
         self.queue = deque(joints(a) for a in actions)
         if any(abs(x) > cfg["max_delta_rad"] for a in self.queue for x in a):

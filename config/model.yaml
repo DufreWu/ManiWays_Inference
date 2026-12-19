@@ -1,0 +1,41 @@
+# mock keeps the existing zero-action integration workflow.
+# rdt requires a verified ManiWays-specific implementation; a standard RDT runner
+# is intentionally not accepted for this checkpoint.
+mode: mock
+checkpoint_path: /home/tiers/models/rdt/A028-K4
+weights: ema
+# Prefer the second physical NVIDIA GPU (index 1). Set CUDA_VISIBLE_DEVICES
+# before launching if the process must see a different enumeration.
+device: cuda:1
+dtype: bfloat16
+
+# Required in rdt mode. The module must expose the configured factory.
+implementation:
+  module: maniways_rdt.runtime
+  factory: create_runtime
+  source_path: null
+
+# A028-K4 uses this fixed, precomputed T5 embedding. Runtime generation of a
+# different instruction is unsupported because only the training instruction
+# feature is present in the checkpoint bundle.
+language:
+  mode: precomputed  # precomputed or online
+  artifact: data_contract/language.pt
+  require_exact_instruction: true
+  model_id: /home/tiers/models/rdt/encoders/t5-v1_1-xxl
+  local_files_only: true
+  max_length: 1024
+
+vision:
+  model_id: /home/tiers/models/rdt/encoders/siglip-so400m-patch14-384
+  local_files_only: true
+  history_size: 2
+  aspect_ratio: pad
+  # Training order is cam_high, cam_right_wrist, cam_left_wrist for each
+  # history frame; current protocol names map as follows.
+  view_order: [front, wrist, left]
+
+output:
+  controller_action: joint_delta_rad
+  action_dimensions: 7
+  gripper_output_index: 7
