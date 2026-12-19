@@ -45,8 +45,13 @@ class RobotClient:
             payload["state_id"] = state_id
         return self._request("POST", "/validate", payload)
 
-    def execute(self, action, duration_s, expected_q=None):
+    def execute(self, action, duration_s, expected_q=None, state_id=None, command_id=None):
+        if expected_q is None or state_id is None or command_id is None:
+            raise RobotClientError(
+                "execute requires expected_q, state_id and command_id"
+            )
         payload = {"action": list(action), "duration_s": float(duration_s)}
-        if expected_q is not None:
-            payload["expected_q"] = list(expected_q)
+        payload["expected_q"] = list(expected_q)
+        payload["state_id"] = state_id
+        payload["command_id"] = command_id
         return self._request("POST", "/action", payload)

@@ -14,10 +14,12 @@ import numpy as np
 from common import ROOT, config
 from jetson.action_buffer import ActionBuffer
 from jetson.camera_capture import Cameras
+from jetson.action_test import request_mock_action
 from jetson.observation_manager import observe
-from jetson.robot_client import RobotClient
+from jetson.robot_client import RobotClient, RobotClientError
 from robot.robot_server import RobotBackend, create_server as create_robot_server
 from robot.motion_test import run_motion_test
+from robot.motion_test import fresh_state
 from server.inference_server import Handler as InferenceHandler
 from server.preprocessing import preprocess
 from server.vla_model import (
@@ -151,7 +153,10 @@ class Pipeline(unittest.TestCase):
                 action, cfg["trajectory_duration_s"], initial, state["state_id"]
             )
             self.assertTrue(checked["valid"])
-            result = client.execute(action, cfg["trajectory_duration_s"], initial)
+            result = client.execute(
+                action, cfg["trajectory_duration_s"], initial, state["state_id"],
+                checked["command_id"],
+            )
             self.assertTrue(result["executed"])
             self.assertAlmostEqual(client.state()["q"][0], initial[0] + action[0])
         finally:
@@ -183,8 +188,14 @@ class Pipeline(unittest.TestCase):
             with urlopen(request, timeout=2) as response:
                 reply = json.loads(response.read())
             action = ActionBuffer(reply, observation["id"], started, robot_cfg).pop()
-            result = robot.execute(action, robot_cfg["trajectory_duration_s"],
-                                   observation["q"])
+            validation = robot.validate(
+                action, robot_cfg["trajectory_duration_s"], observation["q"],
+                observation["robot_state_id"],
+            )
+            result = robot.execute(
+                action, robot_cfg["trajectory_duration_s"], observation["q"],
+                observation["robot_state_id"], validation["command_id"],
+            )
             self.assertTrue(result["executed"])
             self.assertEqual(reply["model_mode"], "mock")
         finally:
@@ -246,6 +257,123 @@ class Pipeline(unittest.TestCase):
             np.testing.assert_allclose(validated["state_q"], first["q"], rtol=0, atol=0)
             np.testing.assert_allclose(validated["target_q"], expected, rtol=0, atol=1e-15)
             self.assertNotEqual(validated["state_q"][2], second["q"][2])
+        finally:
+            server.shutdown()
+            server.server_close()
+            backend.close()
+
+    def test_validated_robot_command_rejects_duplicate(self):
+        cfg = config("robot")
+        backend = RobotBackend("mock", cfg)
+        server = create_robot_server("127.0.0.1", 0, backend)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = RobotClient("127.0.0.1", server.server_port)
+            state = client.state()
+            action = [0.001, 0, 0, 0, 0, 0, 0]
+            validated = client.validate(
+                action, cfg["trajectory_duration_s"], state["q"], state["state_id"]
+            )
+            client.execute(
+                action, cfg["trajectory_duration_s"], state["q"],
+                state["state_id"], validated["command_id"],
+            )
+            with self.assertRaises(RobotClientError) as error:
+                client.execute(
+                    action, cfg["trajectory_duration_s"], state["q"],
+                    state["state_id"], validated["command_id"],
+                )
+            self.assertIn("duplicate", str(error.exception))
+            self.assertEqual(client.status()["actions_executed"], 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            backend.close()
+
+    def test_action_test_uses_synthetic_observation_and_dry_run(self):
+        cfg = config("robot")
+        robot_backend = RobotBackend("mock", cfg)
+        robot_server = create_robot_server("127.0.0.1", 0, robot_backend)
+        inference_server = HTTPServer(("127.0.0.1", 0), InferenceHandler)
+        inference_server.model = create_model({"mode": "mock"})
+        threads = [threading.Thread(target=s.serve_forever, daemon=True)
+                   for s in (robot_server, inference_server)]
+        for thread in threads:
+            thread.start()
+        try:
+            robot = RobotClient("127.0.0.1", robot_server.server_port)
+            before = robot.state()["q"]
+            action = request_mock_action(
+                robot, config("camera"), cfg, instruction="action test",
+                vla_url=f"http://127.0.0.1:{inference_server.server_port}/infer",
+                timeout_s=2.0,
+            )
+            self.assertEqual(len(action), 7)
+            result = __import__(
+                "robot.motion_test", fromlist=["run_action_test"]
+            ).run_action_test(
+                robot, cfg, action=action, duration=cfg["trajectory_duration_s"],
+                execute=False,
+            )
+            self.assertFalse(result["executed"])
+            self.assertEqual(robot.status()["actions_executed"], 0)
+            self.assertEqual(robot.state()["q"], before)
+        finally:
+            for server in (robot_server, inference_server):
+                server.shutdown()
+                server.server_close()
+            robot_backend.close()
+
+    def test_client_ignores_remote_wall_clock_skew(self):
+        cfg = config("robot")
+
+        class SkewedStateClient:
+            def state(self):
+                state = {
+                    "q": list(cfg["initial_q"]),
+                    "state_id": "skewed",
+                    "timestamp": time.time() + 0.832,
+                }
+                return state
+
+        state, q = fresh_state(SkewedStateClient(), cfg["max_age_s"])
+        self.assertEqual(state["state_id"], "skewed")
+        self.assertEqual(q, cfg["initial_q"])
+
+    def test_stale_snapshot_and_command_are_rejected(self):
+        cfg = config("robot")
+        backend = RobotBackend("mock", cfg)
+        server = create_robot_server("127.0.0.1", 0, backend)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = RobotClient("127.0.0.1", server.server_port)
+            state = client.state()
+            action = [0.001, 0, 0, 0, 0, 0, 0]
+            backend._state_snapshots[state["state_id"]]["created_mono"] -= (
+                cfg["max_age_s"] + 1.0
+            )
+            with self.assertRaises(RobotClientError) as snapshot_error:
+                client.validate(
+                    action, cfg["trajectory_duration_s"], state["q"], state["state_id"]
+                )
+            self.assertIn("stale", str(snapshot_error.exception))
+
+            fresh = client.state()
+            validated = client.validate(
+                action, cfg["trajectory_duration_s"], fresh["q"], fresh["state_id"]
+            )
+            backend._validated_commands[validated["command_id"]]["issued_mono"] -= (
+                cfg["max_age_s"] + 1.0
+            )
+            with self.assertRaises(RobotClientError) as command_error:
+                client.execute(
+                    action, cfg["trajectory_duration_s"], fresh["q"],
+                    fresh["state_id"], validated["command_id"],
+                )
+            self.assertIn("stale", str(command_error.exception))
+            self.assertEqual(client.status()["actions_executed"], 0)
         finally:
             server.shutdown()
             server.server_close()

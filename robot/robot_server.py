@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
+import uuid
 
 from common import ROOT, config, joints
 
@@ -107,6 +108,8 @@ class RobotBackend:
         self.last_action_at = None
         self._state_sequence = 0
         self._state_snapshots = OrderedDict()
+        self._validated_commands = OrderedDict()
+        self._consumed_commands = OrderedDict()
 
     def close(self):
         if self.controller:
@@ -121,11 +124,12 @@ class RobotBackend:
             "motion_enabled": self.mode == "hardware" and self.enable_motion,
             "timestamp": time.time(),
             "state_id": state_id,
+            "created_mono": time.monotonic(),
         }
         self._state_snapshots[state_id] = snapshot
         while len(self._state_snapshots) > 64:
             self._state_snapshots.popitem(last=False)
-        return dict(snapshot)
+        return {key: value for key, value in snapshot.items() if key != "created_mono"}
 
     def _snapshot(self, state_id, expected_q):
         snapshot = self._state_snapshots.get(str(state_id))
@@ -136,7 +140,7 @@ class RobotBackend:
             tolerance = float(self.cfg["expected_state_tolerance_rad"])
             if any(abs(a - b) > tolerance for a, b in zip(snapshot["q"], expected)):
                 raise SafetyError("expected_q disagrees with the selected state snapshot")
-        age = time.time() - float(snapshot["timestamp"])
+        age = time.monotonic() - float(snapshot["created_mono"])
         if age < 0 or age > float(self.cfg["max_age_s"]):
             raise SafetyError("robot state snapshot is stale")
         if snapshot["mode"] != self.mode or snapshot["motion_enabled"] != (
@@ -179,12 +183,44 @@ class RobotBackend:
             snapshot = self._snapshot(state_id, expected_q)
             target = validate_limits(snapshot["q"], action, duration,
                                      self.cfg, hardware=hardware)
+            command_id = uuid.uuid4().hex
+            self._validated_commands[command_id] = {
+                "action": list(action), "duration": duration,
+                "state_id": snapshot["state_id"], "state_q": list(snapshot["q"]),
+                "target_q": list(target), "issued_mono": time.monotonic(),
+            }
+            while len(self._validated_commands) > 256:
+                self._validated_commands.popitem(last=False)
             return {"valid": True, "target_q": target, "duration_s": duration,
                     "state_id": snapshot["state_id"], "state_q": list(snapshot["q"]),
-                    "state_timestamp": snapshot["timestamp"]}
+                    "state_timestamp": snapshot["timestamp"],
+                    "command_id": command_id}
 
-    def execute(self, action, duration, expected_q=None):
+    def execute(self, action, duration, expected_q=None, state_id=None, command_id=None):
         with self.lock:
+            if not command_id or not state_id:
+                raise SafetyError("action requires both command_id and state_id")
+            if expected_q is None:
+                raise SafetyError("action requires expected_q")
+            if command_id in self._consumed_commands:
+                raise SafetyError("duplicate robot command rejected")
+            command = self._validated_commands.get(command_id)
+            if command is None:
+                raise SafetyError("unknown or expired robot command_id")
+            if time.monotonic() - command["issued_mono"] > float(self.cfg["max_age_s"]):
+                self._validated_commands.pop(command_id, None)
+                raise SafetyError("validated robot command is stale")
+            if command["state_id"] != str(state_id):
+                raise SafetyError("command_id does not match state_id")
+            if command["action"] != list(action) or command["duration"] != duration:
+                raise SafetyError("command differs from validated action")
+            snapshot = self._snapshot(state_id, expected_q)
+            if snapshot["q"] != command["state_q"]:
+                raise SafetyError("validated state snapshot changed")
+            self._validated_commands.pop(command_id)
+            self._consumed_commands[command_id] = time.monotonic()
+            while len(self._consumed_commands) > 512:
+                self._consumed_commands.popitem(last=False)
             hardware = self.mode in ("read-only", "hardware")
             if hardware and duration != float(self.cfg["trajectory_duration_s"]):
                 raise SafetyError("hardware controller duration is fixed at trajectory_duration_s")
@@ -195,6 +231,11 @@ class RobotBackend:
                        for a, b in zip(self.q, joints(expected_q))):
                     raise SafetyError("robot state changed since the observation")
             target = validate_limits(self.q, action, duration, self.cfg, hardware=hardware)
+            if command_id is not None and any(
+                abs(a - b) > float(self.cfg["expected_state_tolerance_rad"])
+                for a, b in zip(target, command["target_q"])
+            ):
+                raise SafetyError("current target differs from validated target")
             if self.mode in ("read-only", "dry-run"):
                 return {"executed": False, "valid": True, "q": list(self.q),
                         "target_q": target, "mode": self.mode}
@@ -204,7 +245,7 @@ class RobotBackend:
             else:
                 self.q = target
             self.actions_executed += 1
-            self.last_action_at = time.time()
+            self.last_action_at = time.monotonic()
             return {"executed": True, "valid": True, "q": list(self.q),
                     "target_q": target, "mode": self.mode}
 
@@ -246,7 +287,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path in ("/action", "/move"):
                 action, duration = self._action(body)
                 return self._json(200, self.server.backend.execute(
-                    action, duration, body.get("expected_q")))
+                    action, duration, body.get("expected_q"),
+                    body.get("state_id"), body.get("command_id")))
             self._json(404, {"error": "unknown endpoint"})
         except SafetyError as exc:
             self._json(422, {"error": str(exc)})

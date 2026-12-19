@@ -14,17 +14,16 @@ class MotionTestError(RuntimeError):
 
 
 def fresh_state(client, max_age_s):
-    requested_at = time.time()
+    requested_at = time.monotonic()
     state = client.state()
-    received_at = time.time()
+    received_at = time.monotonic()
     q = joints(state["q"])
-    timestamp = float(state.get("timestamp"))
-    if not math.isfinite(timestamp):
+    elapsed = received_at - requested_at
+    if not math.isfinite(float(state.get("timestamp"))):
         raise MotionTestError("robot state timestamp is invalid")
-    if abs(received_at - timestamp) > max_age_s or received_at - requested_at > max_age_s:
+    if elapsed > max_age_s:
         raise MotionTestError(
-            f"robot state is stale (age including clock skew: "
-            f"{received_at - timestamp:.3f} s, request: {received_at - requested_at:.3f} s)"
+            f"robot state request exceeded max_age_s: {elapsed:.3f} s"
         )
     return state, q
 
@@ -69,16 +68,15 @@ def print_comparison(before, expected, after):
     return tolerance
 
 
-def run_motion_test(client, cfg, *, joint, displacement, duration, execute):
+def run_action_test(client, cfg, *, action, duration, execute):
     status, state, q = status_and_state(client, cfg)
     mode = status["mode"]
-    if not 1 <= joint <= 7:
-        raise MotionTestError("joint must be between 1 and 7")
-    if not math.isfinite(displacement) or displacement == 0:
-        raise MotionTestError("displacement must be a finite non-zero value")
-
-    action = [0.0] * 7
-    action[joint - 1] = displacement
+    action = joints(action)
+    moving = [index for index, value in enumerate(action) if value != 0]
+    if not moving:
+        raise MotionTestError("action has no non-zero joint displacement")
+    joint = moving[0] + 1
+    displacement = action[moving[0]]
     hardware = mode in ("read-only", "hardware")
     # The local calculation is a proposal. The server's target is authoritative
     # and must be calculated from the exact state_id returned by GET /state.
@@ -151,7 +149,10 @@ def run_motion_test(client, cfg, *, joint, displacement, duration, execute):
     print("\nPost-confirmation authoritative target:")
     print_plan(validated_q, current_target, action, joint, duration, mode)
 
-    result = client.execute(action, duration, command_q)
+    result = client.execute(
+        action, duration, command_q, state_before["state_id"],
+        current_validation["command_id"],
+    )
     if not result.get("executed"):
         raise MotionTestError("robot server did not execute the validated action")
 
@@ -166,6 +167,17 @@ def run_motion_test(client, cfg, *, joint, displacement, duration, execute):
     print(f"Post-motion verification passed (maximum error {error:.6f} rad).")
     return {"executed": True, "before_q": command_q,
             "target_q": expected_after, "after_q": after_q, "mode": mode}
+
+
+def run_motion_test(client, cfg, *, joint, displacement, duration, execute):
+    if not 1 <= joint <= 7:
+        raise MotionTestError("joint must be between 1 and 7")
+    if not math.isfinite(displacement) or displacement == 0:
+        raise MotionTestError("displacement must be a finite non-zero value")
+    action = [0.0] * 7
+    action[joint - 1] = displacement
+    return run_action_test(client, cfg, action=action, duration=duration,
+                           execute=execute)
 
 
 def main():

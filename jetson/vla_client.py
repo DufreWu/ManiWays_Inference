@@ -75,7 +75,13 @@ def main():
                     delta, duration, obs["q"], obs["robot_state_id"]
                 )
             else:
-                result = robot_client.execute(delta, duration, obs["q"])
+                validation = robot_client.validate(
+                    delta, duration, obs["q"], obs["robot_state_id"]
+                )
+                result = robot_client.execute(
+                    delta, duration, obs["q"], obs["robot_state_id"],
+                    validation["command_id"],
+                )
             print(status["mode"], obs["id"], "q", obs["q"], "delta", delta,
                   "duration_s", duration, "executed", result.get("executed", False),
                   flush=True)

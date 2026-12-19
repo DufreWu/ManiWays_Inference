@@ -97,14 +97,14 @@ C++ 继续保留以下检查：
 - 硬件起始观测与命令位置偏差不超过 0.005 rad；
 - 实时过程中的实际位置与期望位置偏差不超过 0.02 rad。
 
-服务器还在网络动作执行前检查 `expected_q`，偏差超过 `expected_state_tolerance_rad` 时拒绝动作。当前未实现环境碰撞检测、完整动力学验证或独立看门狗。网络断开、进程退出和软件 dry-run 不能替代急停。
+服务器还在网络动作执行前检查 `expected_q`，偏差超过 `expected_state_tolerance_rad` 时拒绝动作。Jetson 使用本机 `time.monotonic()` 只测量 HTTP 请求往返时间，不比较 Jetson 与 Panda2018 的 wall-clock。Panda2018 使用服务端 `time.monotonic()` 对状态快照和一次性验证命令执行 `max_age_s` 过期检查，因此跨设备时钟偏移不影响状态有效性。当前未实现环境碰撞检测、完整动力学验证或独立看门狗。网络断开、进程退出和软件 dry-run 不能替代急停。
 
 ## 机器人 HTTP API（9000）
 
 - `GET /state`：返回 `q`、服务器模式、时间戳和运动使能状态。
 - `GET /status` 或 `/health`：返回控制器状态、已执行动作数和运行时间。
 - `POST /validate`：检查 `action`、`duration_s`、`expected_q` 和 `state_id`，不运动。目标关节始终从指定快照计算，并返回权威 `target_q`。
-- `POST /action`（兼容 `/move`）：执行或模拟动作。`read-only`/`dry-run` 只返回校验结果。
+- `POST /action`（兼容 `/move`）：执行或模拟动作。必须携带 `expected_q`、`state_id` 和 `/validate` 返回的一次性 `command_id`；`read-only`/`dry-run` 只返回校验结果。
 
 动作 JSON 示例：
 
@@ -282,3 +282,80 @@ python3 -m robot.motion_test --joint 1 --displacement 0.001 --duration 0.5 --exe
 程序会再次读取状态，并检查服务器必须为 hardware、Panda2018 必须返回 `motion_enabled: true`。客户端不再对两个不同机器人采样的 target 使用固定误差比较；验证请求携带同一次 `/state` 的 `q` 和 `state_id`，Robot Server 从该缓存快照计算权威目标。操作员确认后，脚本立即再次获取状态快照，检查新鲜度、模式和运动许可，按新快照重新验证，再发送 `/action`。操作员必须在终端准确输入 `EXECUTE`；输入为空、其他文本、EOF 或取消均不会发送 `/action`。服务端仍通过 `expected_q` 拒绝观测与命令之间变化过大的状态，并保留原有 C++ 关节范围、增量、轨迹、位置偏差及 libfranka 实时控制检查。
 
 运动结束后脚本再次读取实际状态，逐关节打印执行前、目标和执行后位置，并要求最大位置误差不超过 `expected_state_tolerance_rad`。`mock` 和 `dry-run` 服务器也不能自动产生真实运动；自动化测试只运行默认 dry-run 路径。
+
+## RTX 到 Panda2018 单动作测试
+
+`jetson.action_test` 只执行一轮 RTX mock VLA 请求，不打开真实相机。Jetson 先读取 Panda2018 的真实关节状态，使用合成三视角图像生成观察，向 RTX 端口 8000 请求一个动作，显示并安全校验该动作。默认只 dry-run，绝不会自动运动。
+
+### 1. RTX 3090
+
+确保 `config/model.yaml` 使用 `mode: mock`，启动：
+
+```bash
+python3 -m server.inference_server
+```
+
+程序会拒绝非 `mock` 模型响应，防止本测试意外使用真实模型输出。
+
+### 2. Panda2018
+
+网络端口联调可以先启动 mock：
+
+```bash
+python3 -m robot.robot_server --mode mock
+```
+
+真实只读检查使用：
+
+```bash
+python3 -m robot.robot_server --mode read-only
+```
+
+只有完成现场安全评估后才启动运动许可：
+
+```bash
+python3 -m robot.robot_server --mode hardware --enable-motion
+```
+
+### 3. Jetson dry-run
+
+直接连接 Panda2018：
+
+```bash
+python3 -m jetson.action_test \
+  --vla-host 192.168.50.57 \
+  --robot-host 192.168.8.101 \
+  --robot-port 9000
+```
+
+通过 SSH 端口转发时，在 Jetson 另一个终端保持转发运行：
+
+```bash
+ssh -N -L 9000:127.0.0.1:9000 yubwei@192.168.8.101
+```
+
+然后只连接本机转发端口：
+
+```bash
+python3 -m jetson.action_test \
+  --vla-host 192.168.50.57 \
+  --robot-host 127.0.0.1 \
+  --robot-port 9000
+```
+
+dry-run 会请求并打印 RTX mock 动作、真实观测位置、授权目标和轨迹时长，但只调用 `/validate`。
+
+### 4. 显式单动作执行
+
+必须同时满足 Panda2018 的 `hardware --enable-motion`、客户端 `--execute` 和终端准确确认 `EXECUTE`：
+
+```bash
+python3 -m jetson.action_test \
+  --vla-host 192.168.50.57 \
+  --robot-host 127.0.0.1 \
+  --robot-port 9000 \
+  --duration 0.5 \
+  --execute
+```
+
+脚本在操作员确认后重新读取状态、模式和运动权限，再使用新状态的 `state_id` 执行验证。`/action` 提交包含 `expected_q`、`state_id` 和一次性 `command_id`。服务端拒绝过期快照、状态漂移超过安全容差、动作篡改及重复命令。成功后程序读取实际七关节位置并报告每轴实际位移；只执行收到的一个动作。
