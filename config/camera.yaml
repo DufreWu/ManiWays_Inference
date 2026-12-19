@@ -1,7 +1,7 @@
 serial_numbers:
-  front: 34227578
-  left: 13448032
-  wrist: 37398307
+  front: 37398307
+  left: 34227578
+  wrist: 13448032
 resolution: HD720
 fps: 30
 depth_mode: NONE
