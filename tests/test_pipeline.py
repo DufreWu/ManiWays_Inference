@@ -17,6 +17,7 @@ from jetson.camera_capture import Cameras
 from jetson.observation_manager import observe
 from jetson.robot_client import RobotClient
 from robot.robot_server import RobotBackend, create_server as create_robot_server
+from robot.motion_test import run_motion_test
 from server.inference_server import Handler as InferenceHandler
 from server.preprocessing import preprocess
 from server.vla_model import (
@@ -54,8 +55,11 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(len(ActionBuffer(reply, "a", time.monotonic(), cfg).queue), 64)
 
     def test_mock_model(self):
-        self.assertEqual(create_model({"mode": "mock"}).predict({}, [0] * 7, "x"),
-                         [[0.0] * 7])
+        actions = create_model({"mode": "mock"}).predict({}, [0] * 7, "x")
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(len(actions[0]), 7)
+        self.assertTrue(all(np.isfinite(actions[0])))
+        self.assertLessEqual(max(map(abs, actions[0])), config("robot")["max_delta_rad"])
 
     def test_preprocess_history_and_gripper(self):
         images = self.encoded_images()
@@ -186,3 +190,25 @@ class Pipeline(unittest.TestCase):
                 server.server_close()
             robot_backend.close()
             cameras.close()
+
+    def test_standalone_motion_test_is_dry_run_by_default(self):
+        cfg = config("robot")
+        backend = RobotBackend("mock", cfg)
+        server = create_robot_server("127.0.0.1", 0, backend)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = RobotClient("127.0.0.1", server.server_port)
+            before = client.state()["q"]
+            result = run_motion_test(
+                client, cfg, joint=2, displacement=0.002,
+                duration=cfg["trajectory_duration_s"], execute=False,
+            )
+            self.assertFalse(result["executed"])
+            self.assertEqual(client.state()["q"], before)
+            self.assertAlmostEqual(result["target_q"][1], before[1] + 0.002)
+            self.assertEqual(client.status()["actions_executed"], 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            backend.close()

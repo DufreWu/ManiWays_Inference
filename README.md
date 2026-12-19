@@ -221,3 +221,53 @@ python3 -m jetson.vla_client --local --steps 3
 Jetson 继续向 `POST /infer` 发送 `id`、`instruction`、7 关节 `q`、三视角 Base64 JPEG、`camera_metadata` 和两帧 `image_history`。服务返回 1 到 64 个 `joint_delta_rad` 动作以及 `horizon`、`action_interval_s`、`joint_order` 和模型模式。Jetson 校验请求 ID、动作维度、有限值、单关节增量、观察时效和模型动作间隔。
 
 A028-K4 的语言、视觉、归一化和检查点约束仍由 `server/vla_model.py` 与 `server/preprocessing.py` 实现；本次重构没有替换模型实现。`config/model.yaml` 默认的 mock 模式不加载 GPU 权重，`rdt` 模式只接受已验证的 ManiWays 专用 runtime。
+
+## 独立单关节运动测试
+
+`robot.motion_test` 只使用 Panda2018 Robot Server，不启动相机，不访问 RTX 3090，也不会调用 VLA。它先读取实际关节状态，再生成只移动一个关节的增量命令。
+
+先在 Panda2018 启动所需模式。默认联调用 mock，真实机只读检查使用 read-only：
+
+```bash
+# Panda2018：无硬件模拟
+python3 -m robot.robot_server --mode mock
+
+# Panda2018：读取真实状态，不运动（需先构建 WITH_FRANKA=ON）
+python3 -m robot.robot_server --mode read-only
+```
+
+在 Jetson、Panda2018 或运维电脑上运行 dry-run。未传 `--execute` 时只调用 `/state` 和 `/validate`，不会调用 `/action`：
+
+```bash
+python3 -m robot.motion_test --joint 1 --displacement 0.001
+```
+
+输出包含真实的当前七个关节、单关节增量、轨迹时长和建议目标。程序检查服务器模式、控制器状态、运动许可、状态时间戳与请求耗时、有限值、增量上限、关节范围和 0.5 至 10 秒轨迹约束。可显式指定时长：
+
+```bash
+python3 -m robot.motion_test --joint 2 --displacement -0.002 --duration 0.5
+```
+
+连接 Jetson 默认地址以外的服务时使用：
+
+```bash
+python3 -m robot.motion_test --host 192.168.8.101 --port 9000 --joint 1 --displacement 0.001
+```
+
+### 真实运动确认
+
+只有现场风险评估完成后，Panda2018 才可启动硬件模式：
+
+```bash
+python3 -m robot.robot_server --mode hardware --enable-motion
+```
+
+测试客户端必须显式添加 `--execute`：
+
+```bash
+python3 -m robot.motion_test --joint 1 --displacement 0.001 --duration 0.5 --execute
+```
+
+程序会再次读取状态，并检查服务器必须为 hardware、Panda2018 必须返回 `motion_enabled: true`。操作员必须在终端准确输入 `EXECUTE`；输入为空、其他文本、EOF 或取消均不会发送 `/action`。服务端仍通过 `expected_q` 拒绝观测与命令之间变化过大的状态，并保留原有 C++ 关节范围、增量、轨迹、位置偏差及 libfranka 实时控制检查。
+
+运动结束后脚本再次读取实际状态，逐关节打印执行前、目标和执行后位置，并要求最大位置误差不超过 `expected_state_tolerance_rad`。`mock` 和 `dry-run` 服务器也不能自动产生真实运动；自动化测试只运行默认 dry-run 路径。

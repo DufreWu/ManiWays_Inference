@@ -1,0 +1,188 @@
+"""Standalone, operator-controlled single-joint test for the Panda2018 service."""
+
+import argparse
+import math
+import time
+
+from common import config, joints
+from jetson.robot_client import RobotClient, RobotClientError
+from robot.robot_server import SafetyError, validate_limits
+
+
+class MotionTestError(RuntimeError):
+    pass
+
+
+def fresh_state(client, max_age_s):
+    requested_at = time.time()
+    state = client.state()
+    received_at = time.time()
+    q = joints(state["q"])
+    timestamp = float(state.get("timestamp"))
+    if not math.isfinite(timestamp):
+        raise MotionTestError("robot state timestamp is invalid")
+    if abs(received_at - timestamp) > max_age_s or received_at - requested_at > max_age_s:
+        raise MotionTestError(
+            f"robot state is stale (age including clock skew: "
+            f"{received_at - timestamp:.3f} s, request: {received_at - requested_at:.3f} s)"
+        )
+    return state, q
+
+
+def status_and_state(client, cfg):
+    status = client.status()
+    state, q = fresh_state(client, float(cfg["max_age_s"]))
+    if status.get("mode") != state.get("mode"):
+        raise MotionTestError("robot status and state report different modes")
+    mode = status["mode"]
+    if mode in ("read-only", "hardware") and status.get("controller_status") != "running":
+        raise MotionTestError("libfranka controller is not running")
+    return status, state, q
+
+
+def print_plan(q, target, action, joint, duration, mode):
+    joint_index = joint - 1
+    print(f"Robot mode: {mode}")
+    print(f"Trajectory duration: {duration:.3f} s")
+    print("Current joints (rad):")
+    print(" ".join(f"J{i + 1}={value:+.6f}" for i, value in enumerate(q)))
+    print("Action (rad):")
+    print(" ".join(f"J{i + 1}={value:+.6f}" for i, value in enumerate(action)))
+    print("Proposed target (rad):")
+    print(" ".join(f"J{i + 1}={value:+.6f}" for i, value in enumerate(target)))
+    print(
+        f"J{joint}: {q[joint_index]:+.6f} -> {target[joint_index]:+.6f} "
+        f"({action[joint_index]:+.6f} rad)"
+    )
+
+
+def print_comparison(before, expected, after):
+    tolerance = max(abs(actual - wanted) for actual, wanted in zip(after, expected))
+    print("Before / expected / after / error (rad):")
+    for index, (start, wanted, actual) in enumerate(zip(before, expected, after), 1):
+        print(
+            f"J{index}: {start:+.6f} / {wanted:+.6f} / {actual:+.6f} / "
+            f"{actual - wanted:+.6f}"
+        )
+    return tolerance
+
+
+def run_motion_test(client, cfg, *, joint, displacement, duration, execute):
+    status, state, q = status_and_state(client, cfg)
+    mode = status["mode"]
+    if not 1 <= joint <= 7:
+        raise MotionTestError("joint must be between 1 and 7")
+    if not math.isfinite(displacement) or displacement == 0:
+        raise MotionTestError("displacement must be a finite non-zero value")
+
+    action = [0.0] * 7
+    action[joint - 1] = displacement
+    hardware = mode in ("read-only", "hardware")
+    # Perform the same local checks as Panda2018 before any network action.
+    target = validate_limits(q, action, duration, cfg, hardware=hardware)
+    validated = client.validate(action, duration)
+    if not validated.get("valid"):
+        raise MotionTestError("robot server rejected the proposed action")
+    server_target = joints(validated.get("target_q"))
+    if any(abs(a - b) > 1e-12 for a, b in zip(target, server_target)):
+        raise MotionTestError("local and robot-server targets disagree")
+
+    print_plan(q, target, action, joint, duration, mode)
+    if not execute:
+        print(f"Motion permission reported by server: {bool(status.get('motion_enabled'))}")
+        print("Dry-run only: no action was sent to /action and no motion occurred.")
+        return {"executed": False, "before_q": q, "target_q": target,
+                "after_q": None, "mode": mode}
+
+    if mode in ("read-only", "dry-run"):
+        raise MotionTestError(f"server mode {mode!r} cannot execute motion")
+    if mode == "hardware":
+        if not status.get("motion_enabled") or not state.get("motion_enabled"):
+            raise MotionTestError("physical motion is not enabled on Panda2018")
+    elif mode != "mock":
+        raise MotionTestError(f"unsupported robot mode {mode!r}")
+
+    # Refresh the actual state and proposal immediately before operator approval.
+    # The server receives this exact state as expected_q and rejects drift.
+    status_before, state_before, command_q = status_and_state(client, cfg)
+    if status_before.get("mode") != mode:
+        raise MotionTestError("robot mode changed before execution")
+    if mode == "hardware" and not (
+        status_before.get("motion_enabled") and state_before.get("motion_enabled")
+    ):
+        raise MotionTestError("physical motion permission changed before execution")
+    current_target = validate_limits(
+        command_q, action, duration, cfg, hardware=mode in ("read-only", "hardware")
+    )
+    current_validation = client.validate(action, duration)
+    if not current_validation.get("valid"):
+        raise MotionTestError("robot server rejected the refreshed action")
+    current_server_target = joints(current_validation.get("target_q"))
+    if any(abs(a - b) > 1e-12 for a, b in zip(current_target, current_server_target)):
+        raise MotionTestError("refreshed local and robot-server targets disagree")
+    print("\nRefreshed immediately before operator confirmation:")
+    print_plan(command_q, current_target, action, joint, duration, mode)
+    print(f"Motion permission reported by server: {bool(status_before.get('motion_enabled'))}")
+
+    warning = ("PHYSICAL MOTION" if mode == "hardware" else "mock state update")
+    print(f"\nWARNING: --execute requests {warning} on J{joint} by {displacement:+.6f} rad.")
+    print("Verify the workspace, brakes, collision conditions, and operator position.")
+    try:
+        confirmation = input("Type EXECUTE exactly to continue: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        confirmation = ""
+    if confirmation != "EXECUTE":
+        print("Cancelled: no /action request was sent.")
+        return {"executed": False, "cancelled": True, "before_q": command_q,
+                "target_q": current_target, "after_q": None, "mode": mode}
+
+    result = client.execute(action, duration, command_q)
+    if not result.get("executed"):
+        raise MotionTestError("robot server did not execute the validated action")
+
+    _, _, after_q = status_and_state(client, cfg)
+    expected_after = current_target
+    error = print_comparison(command_q, expected_after, after_q)
+    tolerance = float(cfg["expected_state_tolerance_rad"])
+    if error > tolerance:
+        raise MotionTestError(
+            f"post-motion position mismatch {error:.6f} rad exceeds {tolerance:.6f} rad"
+        )
+    print(f"Post-motion verification passed (maximum error {error:.6f} rad).")
+    return {"executed": True, "before_q": command_q,
+            "target_q": expected_after, "after_q": after_q, "mode": mode}
+
+
+def main():
+    net, robot = config("network"), config("robot")
+    parser = argparse.ArgumentParser(
+        description="Standalone single-joint Panda2018 motion test; dry-run by default"
+    )
+    parser.add_argument("--host", default=net["robot_server_ip"])
+    parser.add_argument("--port", type=int, default=net["robot_server_port"])
+    parser.add_argument("--local", action="store_true",
+                        help="connect to a robot server on 127.0.0.1")
+    parser.add_argument("--joint", type=int, default=1, metavar="1-7")
+    parser.add_argument("--displacement", type=float, default=0.001, metavar="RAD")
+    parser.add_argument("--duration", type=float,
+                        default=float(robot["trajectory_duration_s"]), metavar="SECONDS")
+    parser.add_argument("--execute", action="store_true",
+                        help="after validation, ask the operator to explicitly confirm motion")
+    args = parser.parse_args()
+
+    host = "127.0.0.1" if args.local else args.host
+    client = RobotClient(
+        host, args.port,
+        max(float(net["robot_timeout_s"]), args.duration + 1.0)
+    )
+    try:
+        run_motion_test(
+            client, robot, joint=args.joint, displacement=args.displacement,
+            duration=args.duration, execute=args.execute,
+        )
+    except (MotionTestError, SafetyError, RobotClientError, ValueError) as exc:
+        parser.exit(2, f"motion test aborted safely: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
