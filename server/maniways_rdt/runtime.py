@@ -138,7 +138,7 @@ class ManiWaysPolicy(nn.Module):
     def adapt_conditions(self, lang_tokens, img_tokens, state_tokens):
         return (
             self.lang_adaptor(lang_tokens),
-            self.img_adaptor(img_tokens),
+            self.img_adaptor(imgTokens),
             self.state_adaptor(state_tokens),
         )
 
@@ -175,6 +175,30 @@ class ManiWaysPolicy(nn.Module):
             x = block(x, condition, mask)
         return model.final_layer(x)[:, -self.pred_horizon :]
 
+    def _prototype_forward(
+        self,
+        x: torch.Tensor,
+        frequency: torch.Tensor,
+        timestep: torch.Tensor,
+        language: torch.Tensor,
+        image: torch.Tensor,
+        language_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Public RDT forward path without ManiWays body-style conditioning."""
+        model = self.model
+        timestep = model.t_embedder(timestep).unsqueeze(1)
+        frequency = model.freq_embedder(frequency).unsqueeze(1)
+        if timestep.shape[0] == 1:
+            timestep = timestep.expand(x.shape[0], -1, -1)
+        x = torch.cat((timestep, frequency, x), dim=1) + model.x_pos_embed
+        language = language + model.lang_cond_pos_embed[:, : language.shape[1]]
+        image = image + model.img_cond_pos_embed
+        conditions = (language, image)
+        masks = (language_mask, None)
+        for index, block in enumerate(model.blocks):
+            x = block(x, conditions[index % 2], masks[index % 2])
+        return model.final_layer(x)[:, -self.pred_horizon :]
+
     @torch.no_grad()
     def predict_action(
         self,
@@ -185,6 +209,7 @@ class ManiWaysPolicy(nn.Module):
         image_embeddings: torch.Tensor,
         control_frequency: float,
         action_mask: torch.Tensor,
+        prototype: bool = False,
     ) -> torch.Tensor:
         state_input = state_128
         state_tokens = torch.cat((state_input, action_mask), dim=2)
@@ -218,15 +243,15 @@ class ManiWaysPolicy(nn.Module):
             actions = torch.cat((noisy_action, action_mask_full), dim=2)
             action_tokens = self.state_adaptor(actions)
             trajectory = torch.cat((state_tokens, action_tokens), dim=1)
-            model_output = self._body_forward(
-                trajectory,
-                frequencies,
-                step.unsqueeze(0).to(state_tokens.device),
-                language,
-                image,
-                language_mask,
-                style,
-            )
+            timestep = step.unsqueeze(0).to(state_tokens.device)
+            if prototype:
+                model_output = self._prototype_forward(
+                    trajectory, frequencies, timestep, language, image, language_mask
+                )
+            else:
+                model_output = self._body_forward(
+                    trajectory, frequencies, timestep, language, image, language_mask, style
+                )
             noisy_action = self.noise_scheduler_sample.step(
                 model_output, step, noisy_action
             ).prev_sample.to(state_tokens.dtype)
@@ -243,6 +268,7 @@ class ManiWaysRuntime:
         device: str,
         dtype: str,
         manifest: dict[str, Any],
+        runtime_mode: str = "strict",
     ):
         try:
             from models.rdt_runner import RDTRunner
@@ -257,6 +283,9 @@ class ManiWaysRuntime:
         self.device = torch.device(device)
         self.dtype = getattr(torch, dtype)
         self.manifest = manifest
+        self.runtime_mode = runtime_mode
+        if self.runtime_mode not in ("strict", "prototype"):
+            raise ValueError(f"unsupported runtime mode: {self.runtime_mode}")
         self.control_frequency = float(manifest["control_frequency_hz"])
         rdt = RDTRunner(
             action_dim=int(architecture["action_dim"]),
@@ -273,11 +302,11 @@ class ManiWaysRuntime:
         )
         self.policy = ManiWaysPolicy(rdt, architecture)
         tensors = load_file(str(weights_path), device="cpu")
-        result = self.policy.load_state_dict(tensors, strict=True)
-        if result.missing_keys or result.unexpected_keys:
+        result = self.policy.load_state_dict(tensors, strict=self.runtime_mode == "strict")
+        if self.runtime_mode == "strict" and (result.missing_keys or result.unexpected_keys):
             raise RuntimeError("checkpoint did not load with an exact key match")
         custom = [key for key in tensors if any(key.startswith(prefix) for prefix in _BODY_KEYS)]
-        if len(custom) != 76:
+        if self.runtime_mode == "strict" and len(custom) != 76:
             raise RuntimeError(f"expected 76 body-style tensors, found {len(custom)}")
         self.loaded_weight_count = len(tensors)
         self.loaded_body_weight_count = len(custom)
@@ -350,6 +379,7 @@ class ManiWaysRuntime:
             image_embeddings=image_embeddings,
             control_frequency=self.control_frequency,
             action_mask=action_mask,
+            prototype=self.runtime_mode == "prototype",
         )
         output = result.squeeze(0).float().cpu().numpy()
         if output.shape != (64, 8) or not np.isfinite(output).all():
@@ -367,6 +397,7 @@ def create_runtime(
     language_artifact,
     device,
     dtype,
+    runtime_mode="strict",
 ):
     """Create the checkpoint-specific runtime required by ``server.vla_model``."""
     del training_config, language_artifact
@@ -379,4 +410,5 @@ def create_runtime(
         manifest=manifest,
         device=device,
         dtype=dtype,
+        runtime_mode=runtime_mode,
     )

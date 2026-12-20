@@ -318,6 +318,11 @@ class ManiWaysRDTModel:
 
     def _load_runtime(self, model_config):
         implementation = model_config["implementation"]
+        runtime_mode = implementation.get("runtime_mode", "strict")
+        if runtime_mode not in ("strict", "prototype"):
+            raise ModelConfigurationError(f"invalid runtime_mode: {runtime_mode}")
+        self.runtime_mode = runtime_mode
+        self.mode = "rdt-prototype" if runtime_mode == "prototype" else "rdt"
         module_name = implementation["module"]
         factory_name = implementation["factory"]
         source_path = implementation.get("source_path")
@@ -354,6 +359,7 @@ class ManiWaysRDTModel:
             language_artifact=self._language,
             device=self.device,
             dtype=self.dtype,
+            runtime_mode=runtime_mode,
         )
         if not callable(getattr(runtime, "predict_normalized", None)):
             raise ModelConfigurationError(
