@@ -321,6 +321,12 @@ class ManiWaysRDTModel:
         module_name = implementation["module"]
         factory_name = implementation["factory"]
         source_path = implementation.get("source_path")
+        local_server_path = Path(__file__).resolve().parent
+        if (local_server_path / "maniways_rdt").is_dir():
+            server_path = str(local_server_path)
+            if server_path in sys.path:
+                sys.path.remove(server_path)
+            sys.path.insert(0, server_path)
         if source_path:
             source_path = Path(source_path).expanduser().resolve()
             if not source_path.exists():
