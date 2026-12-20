@@ -13,7 +13,7 @@ dtype: bfloat16
 implementation:
   module: maniways_rdt.runtime
   factory: create_runtime
-  source_path: null
+  source_path: /home/tiers/RoboticsDiffusionTransformer
 
 # A028-K4 uses this fixed, precomputed T5 embedding. Runtime generation of a
 # different instruction is unsupported because only the training instruction

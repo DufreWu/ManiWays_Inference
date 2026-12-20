@@ -162,7 +162,28 @@ conda activate maniways
 python3 -m server.inference_server
 ```
 
-默认 `config/model.yaml` 使用 mock 零动作模型，保留原 ManiWays 实现。启用 RDT 前必须准备已验证的 ManiWays 专用 runtime、权重及检查点契约。
+RTX 的 `config/model.yaml` 当前启用 A028-K4 RDT。若需零动作集成测试，可显式切换为 mock；RDT 模式不会回退到标准 RDT。
+
+### ManiWays A028-K4 runtime
+
+仓库内的 `maniways_rdt.runtime:create_runtime` 是该检查点的专用实现。它完整实例化 `posterior`、`prior` 和 `style_projection`，并对 safetensors 执行 `strict=True` 加载；两份检查点都包含 400 个总权重键，其中 76 个 body-style 自定义键。标准 `RDTRunner` 不能替代此 runtime。
+
+RTX 上已安装的公共 RDT 骨干源码位于 `/home/tiers/RoboticsDiffusionTransformer`，并在 `config/model.yaml` 中配置为：
+
+```yaml
+implementation:
+  module: maniways_rdt.runtime
+  factory: create_runtime
+  source_path: /home/tiers/RoboticsDiffusionTransformer
+```
+
+加载验证（必须在 `maniways` Conda 环境执行）：
+
+```bash
+python -m unittest tests.test_pipeline.Pipeline.test_rdt_loads_verified_runtime -v
+```
+
+真实推理接口 `predict_normalized(...)` 返回有限值数组，形状固定为 `(64, 8)`。检查点缺失、400 键严格匹配失败、76 个自定义键数量错误或输出形状错误都会拒绝启动。Dashboard 选择 RDT 后，RTX 服务只需重启，不需要修改为官方 RDT 模块。
 
 ### 2. Panda2018（192.168.8.101 / 172.16.0.5）
 

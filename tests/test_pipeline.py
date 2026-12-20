@@ -114,15 +114,25 @@ class Pipeline(unittest.TestCase):
         with self.assertRaises(ModelInferenceError):
             embedder.encode("different instruction")
 
-    def test_rdt_rejects_missing_verified_runtime(self):
+    def test_rdt_loads_verified_runtime(self):
         cfg = config("model")
         cfg["mode"] = "rdt"
         if not Path(cfg["checkpoint_path"]).is_dir():
             self.skipTest("RTX checkpoint is not mounted in this environment")
-        with self.assertRaises(ModelConfigurationError) as error:
-            ManiWaysRDTModel(cfg)
-        self.assertIn("verified ManiWays-specific runtime", str(error.exception))
-        self.assertIn("76 checkpoint body-style keys", str(error.exception))
+        model = ManiWaysRDTModel(cfg)
+        self.assertEqual(type(model.runtime).__module__, "maniways_rdt.runtime")
+        self.assertEqual(model.runtime.loaded_weight_count, 400)
+        self.assertEqual(model.runtime.loaded_body_weight_count, 76)
+        embeddings, mask = model.language.encode(model.contract.manifest["instruction"])
+        images = [np.zeros((32, 48, 3), dtype=np.uint8) for _ in range(6)]
+        output = model.runtime.predict_normalized(
+            images=images,
+            state=np.zeros(8, dtype=np.float32),
+            language_embeddings=embeddings,
+            language_attention_mask=mask,
+        )
+        self.assertEqual(output.shape, (64, 8))
+        self.assertTrue(np.isfinite(output).all())
 
     def test_controller(self):
         cfg = config("robot")
@@ -277,12 +287,12 @@ class Pipeline(unittest.TestCase):
             )
             client.execute(
                 action, cfg["trajectory_duration_s"], state["q"],
-                state["state_id"], validated["command_id"],
+                state["id"], validated["command_id"],
             )
             with self.assertRaises(RobotClientError) as error:
                 client.execute(
                     action, cfg["trajectory_duration_s"], state["q"],
-                    state["state_id"], validated["command_id"],
+                    state["id"], validated["command_id"],
                 )
             self.assertIn("duplicate", str(error.exception))
             self.assertEqual(client.status()["actions_executed"], 1)
