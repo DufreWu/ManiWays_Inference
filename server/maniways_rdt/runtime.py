@@ -138,7 +138,7 @@ class ManiWaysPolicy(nn.Module):
     def adapt_conditions(self, lang_tokens, img_tokens, state_tokens):
         return (
             self.lang_adaptor(lang_tokens),
-            self.img_adaptor(imgTokens),
+            self.img_adaptor(img_tokens),
             self.state_adaptor(state_tokens),
         )
 
