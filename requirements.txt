@@ -4,3 +4,4 @@ opencv-python-headless
 fastapi
 uvicorn
 httpx
+paramiko

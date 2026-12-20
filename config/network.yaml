@@ -1,5 +1,7 @@
 # RTX 3090: VLA inference server
 server_ip: 192.168.50.57
+inference_ssh_user: tiers
+inference_repo_name: ManiWays_Inference
 bind: 0.0.0.0
 port: 8000
 timeout_s: 2.0
@@ -10,6 +12,8 @@ jetson_fci_ip: 192.168.8.103
 
 # Panda2018: robot HTTP/JSON server on the dedicated Ethernet
 robot_server_ip: 192.168.8.101
+robot_ssh_user: yubwei
+robot_repo_name: ManiWays_Inference
 robot_server_bind: 0.0.0.0
 robot_server_port: 9000
 robot_timeout_s: 3.0

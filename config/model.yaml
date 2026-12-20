@@ -1,7 +1,7 @@
 # mock keeps the existing zero-action integration workflow.
 # rdt requires a verified ManiWays-specific implementation; a standard RDT runner
 # is intentionally not accepted for this checkpoint.
-mode: mock
+mode: rdt
 checkpoint_path: /home/tiers/models/rdt/A028-K4
 weights: ema
 # Prefer the second physical NVIDIA GPU (index 1). Set CUDA_VISIBLE_DEVICES

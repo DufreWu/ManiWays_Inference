@@ -25,6 +25,11 @@ def main():
         type=Path,
         default=ROOT / "dashboard" / "logs" / "motion_audit.jsonl",
     )
+    parser.add_argument(
+        "--cameras",
+        action="store_true",
+        help="open two ZED cameras and one ZED Mini by configured serial number",
+    )
     args = parser.parse_args()
     client = RobotClient(
         args.robot_host,
@@ -36,6 +41,7 @@ def main():
         robot_cfg=robot_cfg,
         enable_motion=args.enable_motion,
         audit_file=args.audit_file,
+        live_cameras=args.cameras,
     )
     uvicorn.run(app, host=args.host, port=args.port)
 

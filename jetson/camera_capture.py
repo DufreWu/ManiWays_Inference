@@ -107,7 +107,7 @@ class Cameras:
         for side in ("left_cam", "right_cam"):
             value = getattr(parameters, side, None)
             if value is not None:
-                calibration[side.removesuffix("_cam")] = self._camera_parameters(value)
+                calibration[side[:-4] if side.endswith("_cam") else side] = self._camera_parameters(value)
         stereo_transform = getattr(parameters, "stereo_transform", None)
         if stereo_transform is not None:
             matrix = getattr(stereo_transform, "m", None)

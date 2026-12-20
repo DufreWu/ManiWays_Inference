@@ -1,0 +1,60 @@
+"""Safe one-shot Jetson-to-RTX VLA inference for the dashboard."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any
+from urllib.request import ProxyHandler, build_opener
+
+from common import config, joints
+from jetson.action_buffer import ActionBuffer
+from jetson.vla_client import infer
+
+
+class DashboardInferenceService:
+    """Build an observation and fetch one action chunk without robot motion."""
+
+    def __init__(self, cameras, robot, network: dict[str, Any], robot_cfg: dict[str, Any]):
+        self.cameras = cameras
+        self.robot = robot
+        self.network = network
+        self.robot_cfg = robot_cfg
+        self.http = build_opener(ProxyHandler({}))
+
+    def run(self, instruction: str) -> dict[str, Any]:
+        started = time.monotonic()
+        images, metadata, history = self.cameras.observation_frames()
+        state = self.robot.state()
+        q = joints(state["q"])
+        observation = {
+            "id": uuid.uuid4().hex,
+            "instruction": instruction,
+            "images": images,
+            "image_history": history,
+            "q": q,
+            "robot_state_id": state["state_id"],
+            "camera_metadata": metadata,
+            "gripper_position_m": self.robot_cfg.get("gripper_position_m"),
+        }
+        url = f"http://{self.network['server_ip']}:{self.network['port']}/infer"
+        network_started = time.monotonic()
+        reply = infer(self.http, url, observation, float(self.network["timeout_s"]))
+        round_trip_ms = (time.monotonic() - network_started) * 1000.0
+        buffer = ActionBuffer(reply, observation["id"], started, self.robot_cfg)
+        first_action = buffer.pop()
+        return {
+            "id": observation["id"],
+            "instruction": instruction,
+            "executed": False,
+            "url": url,
+            "round_trip_ms": round_trip_ms,
+            "robot_state_id": state["state_id"],
+            "q": q,
+            "camera_serials": {
+                name: value.get("serial_number") for name, value in metadata.items()
+            },
+            "reply": reply,
+            "actions": reply.get("actions"),
+            "first_action": first_action,
+        }

@@ -1,7 +1,11 @@
 """FastAPI entry point for the operator dashboard."""
 
+from __future__ import annotations
+
 import os
 from pathlib import Path
+from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -12,6 +16,9 @@ from common import ROOT, config
 from jetson.robot_client import RobotClient
 
 from .audit import AuditLog
+from .cameras import CameraDashboardService
+from .connections import ConnectionProbe
+from .inference import DashboardInferenceService
 from .service import DashboardError, DashboardService
 
 
@@ -26,6 +33,18 @@ class ExecuteRequest(BaseModel):
     confirmation: str
 
 
+class ConnectionRequest(BaseModel):
+    host: str = Field(..., min_length=1, max_length=255)
+    username: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=1024)
+    restart: bool = False
+    model_mode: Optional[str] = None
+
+
+class InferenceRequest(BaseModel):
+    instruction: str = Field(..., min_length=1, max_length=4096)
+
+
 def create_app(
     *,
     robot_client: RobotClient | None = None,
@@ -33,12 +52,20 @@ def create_app(
     enable_motion: bool = False,
     audit_file: Path | str | None = None,
     preview_ttl_s: float = 30.0,
+    camera_cfg: dict | None = None,
+    live_cameras: bool = False,
+    cameras=None,
 ) -> FastAPI:
     net = config("network")
     timeout = max(float(net["robot_timeout_s"]), float((robot_cfg or config("robot"))["trajectory_duration_max_s"]) + 1.0)
     client = robot_client or RobotClient(
         net["robot_server_ip"], net["robot_server_port"], timeout
     )
+    robot_url = urlsplit(getattr(client, "base_url", ""))
+    if robot_url.hostname and robot_url.port:
+        net = dict(net)
+        net["robot_server_ip"] = robot_url.hostname
+        net["robot_server_port"] = robot_url.port
     log_path = audit_file or ROOT / "dashboard" / "logs" / "motion_audit.jsonl"
     audit = AuditLog(log_path)
     service = DashboardService(
@@ -48,6 +75,13 @@ def create_app(
         preview_ttl_s=preview_ttl_s,
         audit=audit,
     )
+    camera_service = CameraDashboardService(
+        camera_cfg or config("camera"), live=live_cameras, cameras=cameras
+    )
+    connection_probe = ConnectionProbe(net)
+    inference_service = DashboardInferenceService(
+        camera_service, client, net, robot_cfg or config("robot")
+    )
 
     app = FastAPI(
         title="ManiWays Robot Dashboard",
@@ -55,6 +89,8 @@ def create_app(
         version="1.0.0",
     )
     app.state.dashboard = service
+    app.state.cameras = camera_service
+    app.state.connections = connection_probe
     static_dir = ROOT / "dashboard" / "static"
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
@@ -92,6 +128,42 @@ def create_app(
     @app.get("/api/events")
     def events(limit: int = Query(100, ge=1, le=500)):
         return {"events": service.recent_events(limit)}
+
+    @app.get("/api/connections")
+    def connections():
+        return connection_probe.all()
+
+    @app.post("/api/connections/{target}/connect")
+    def connect(target: str, request: ConnectionRequest):
+        try:
+            return connection_probe.login(
+                target, request.host, request.username, request.password,
+                restart=request.restart,
+                model_mode=request.model_mode,
+            )
+        except ValueError as exc:
+            status_code = 404 if str(exc) == "target must be inference or robot" else 422
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/inference")
+    def run_inference(request: InferenceRequest):
+        try:
+            return inference_service.run(request.instruction)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"VLA inference failed: {exc}") from exc
+
+    @app.get("/api/cameras")
+    def camera_snapshot():
+        try:
+            return camera_service.snapshot()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Camera capture failed: {exc}") from exc
+
+    @app.on_event("shutdown")
+    def close_cameras():
+        camera_service.close()
 
     return app
 

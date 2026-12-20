@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ManiWays 机器人控制台</title>
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=5">
 </head>
 <body>
   <div class="app-shell">
@@ -24,8 +24,8 @@
         <button class="phase active" type="button" data-phase="3">
           <span class="phase-number">03</span><span><b>安全硬件运动</b><small>确认 · 执行 · 验证</small></span><i></i>
         </button>
-        <button class="phase planned" type="button" data-phase="4">
-          <span class="phase-number">04</span><span><b>视觉与末端位姿</b><small>相机流 · TCP Pose</small></span><em>规划</em>
+        <button class="phase active" type="button" data-phase="4">
+          <span class="phase-number">04</span><span><b>视觉与末端位姿</b><small>相机流 · TCP Pose</small></span><i></i>
         </button>
         <button class="phase planned" type="button" data-phase="5">
           <span class="phase-number">05</span><span><b>ManiWays 推理</b><small>模型 · 动作轨迹</small></span><em>规划</em>
@@ -61,6 +61,25 @@
           <div class="permission" id="permission-card">
             <div class="permission-icon" aria-hidden="true">◇</div>
             <div><span class="permission-label">MOTION PERMISSION</span><strong id="permission">只读模式</strong><small id="permission-note">Dashboard 运动执行未启用</small></div>
+          </div>
+        </section>
+
+        <section class="connections-panel panel" aria-label="远端服务连接">
+          <div class="section-heading">
+            <div><p class="eyebrow">REMOTE CONNECTIONS</p><h2>设备服务连接</h2><p>点击连接会探测已配置地址，不会执行运动。</p></div>
+            <button id="connect-all" class="icon-button" type="button">连接全部服务</button>
+          </div>
+          <div class="connection-grid">
+            <article id="inference-connection-card" class="service-card offline">
+              <div class="service-icon inference">AI</div>
+              <div class="service-copy"><span>RTX 3090 · 推理服务器</span><strong id="inference-connection-state">未连接</strong><small id="inference-connection-endpoint">192.168.50.57:8000</small><p id="inference-connection-detail">等待连接探测</p></div>
+              <button class="connect-button" type="button" data-connect="inference">连接 / 重试</button>
+            </article>
+            <article id="robot-connection-card" class="service-card offline">
+              <div class="service-icon robot">R</div>
+              <div class="service-copy"><span>Panda2018 · Robot Server</span><strong id="robot-connection-state">未连接</strong><small id="robot-connection-endpoint">192.168.8.101:9000</small><p id="robot-connection-detail">等待连接探测</p></div>
+              <button class="connect-button" type="button" data-connect="robot">连接 / 重试</button>
+            </article>
           </div>
         </section>
 
@@ -115,6 +134,47 @@
           </article>
         </section>
 
+        <section id="camera-panel" class="camera-panel panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">Phase 4 · MULTI-CAMERA VISION</p><h2>三路 ZED 相机画面</h2><p>两台 ZED 与一台 ZED Mini 的同步采样与设备信息。</p></div>
+            <span id="camera-status" class="camera-status connecting"><i></i>正在连接</span>
+          </div>
+          <div class="camera-grid">
+            <article class="camera-card" data-camera="front">
+              <div class="camera-image-wrap"><img id="camera-front" alt="前方环境相机画面"><span class="camera-overlay">加载中</span></div>
+              <div class="camera-caption"><div><span class="camera-role">前方环境</span><strong>—</strong></div><em>ZED</em></div>
+              <small class="camera-meta">序列号 — · 时间戳 —</small>
+            </article>
+            <article class="camera-card" data-camera="left">
+              <div class="camera-image-wrap"><img id="camera-left" alt="左侧环境相机画面"><span class="camera-overlay">加载中</span></div>
+              <div class="camera-caption"><div><span class="camera-role">左侧环境</span><strong>—</strong></div><em>ZED</em></div>
+              <small class="camera-meta">序列号 — · 时间戳 —</small>
+            </article>
+            <article class="camera-card" data-camera="wrist">
+              <div class="camera-image-wrap"><img id="camera-wrist" alt="手腕 ZED Mini 相机画面"><span class="camera-overlay">加载中</span></div>
+              <div class="camera-caption"><div><span class="camera-role">手腕视角</span><strong>—</strong></div><em>ZED Mini</em></div>
+              <small class="camera-meta">序列号 — · 时间戳 —</small>
+            </article>
+          </div>
+          <p id="camera-note" class="camera-note">合成模式不会连接物理相机。真实采集需使用 dashboard --cameras 启动。</p>
+        </section>
+
+        <section class="vla-panel panel">
+          <div class="section-heading">
+            <div><p class="eyebrow">VLA TRANSPORT TEST</p><h2>Jetson → RTX 推理测试</h2><p>发送当前 Robot 状态、两帧三路 ZED 图像并接收完整 action chunk。此流程不执行机器人动作。</p></div>
+            <span class="read-only">NO MOTION</span>
+          </div>
+          <form id="inference-form" class="inference-form">
+            <label>任务指令<input id="instruction" type="text" value="Hold position" required></label>
+            <button id="run-inference" class="secondary" type="submit">发送相机数据并运行推理</button>
+          </form>
+          <div id="inference-result" class="inference-result hidden">
+            <div class="inference-summary"><span id="inference-mode">—</span><span id="inference-latency">—</span><span id="inference-horizon">—</span></div>
+            <pre id="action-chunk">—</pre>
+            <p id="inference-meta" class="camera-note"></p>
+          </div>
+        </section>
+
         <section class="roadmap panel">
           <div class="section-heading">
             <div><p class="eyebrow">PLATFORM ROADMAP</p><h2>五阶段能力</h2><p>当前实现覆盖状态监控、模拟控制与安全硬件执行。</p></div>
@@ -123,7 +183,7 @@
             <article class="roadmap-card complete"><span>01</span><b>连接与监控</b><small>连接状态 · 七关节角度 · 机器人状态</small><em>已实现</em></article>
             <article class="roadmap-card complete"><span>02</span><b>模拟与预览</b><small>模拟控制 · 动作预览 · Validation</small><em>已实现</em></article>
             <article class="roadmap-card complete"><span>03</span><b>安全硬件控制</b><small>验证 · 操作员确认 · 位置回检</small><em>按权限启用</em></article>
-            <article class="roadmap-card planned"><span>04</span><b>视觉与位姿</b><small>摄像头画面 · 末端执行器位姿</small><em>模块接口预留</em></article>
+            <article class="roadmap-card complete"><span>04</span><b>视觉与位姿</b><small>三路 ZED 画面 · 设备信息</small><em>视觉已实现</em></article>
             <article class="roadmap-card planned"><span>05</span><b>ManiWays 推理</b><small>模型推理 · 动作轨迹可视化</small><em>模块接口预留</em></article>
           </div>
         </section>
@@ -137,6 +197,19 @@
   </div>
 
   <div id="toast" class="toast hidden" role="alert"></div>
-  <script src="/static/app.js" defer></script>
+  <dialog id="ssh-dialog" class="ssh-dialog">
+    <form id="ssh-form" method="dialog">
+      <div class="dialog-heading"><div><p class="eyebrow">SECURE REMOTE LOGIN</p><h2 id="ssh-title">连接远端服务</h2></div><button id="ssh-close" class="dialog-close" type="button" aria-label="关闭">×</button></div>
+      <label>服务器 IP<input id="ssh-host" type="text" inputmode="decimal" required></label>
+      <label>SSH 用户名<input id="ssh-username" type="text" autocomplete="username" required></label>
+      <label>SSH 密码<input id="ssh-password" type="password" autocomplete="current-password" required></label>
+      <label id="model-mode-field">RTX 模型模式<select id="ssh-model-mode"><option value="rdt">RDT 真实推理</option><option value="mock">Mock 测试</option></select></label>
+      <label class="ssh-restart-option"><input id="ssh-restart" type="checkbox"><span>重启远端服务后连接（配置已修改时使用）</span></label>
+      <p id="ssh-safety" class="ssh-safety"></p>
+      <p id="ssh-message" class="ssh-message hidden" role="alert"></p>
+      <div class="dialog-actions"><button id="ssh-cancel" class="icon-button" type="button">取消</button><button id="ssh-submit" class="secondary" type="submit">连接并启动服务</button></div>
+    </form>
+  </dialog>
+  <script src="/static/app.js?v=7" defer></script>
 </body>
 </html>

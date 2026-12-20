@@ -1,5 +1,7 @@
 """Dashboard orchestration that delegates all safety decisions to robot interfaces."""
 
+from __future__ import annotations
+
 import math
 import threading
 import time

@@ -45,6 +45,14 @@ python3 -m robot.robot_server --mode read-only
 python3 -m dashboard --host 0.0.0.0 --port 8080
 ```
 
+This default starts with synthetic camera frames, so the UI and API can be tested without holding physical camera devices. To open the three configured cameras, use:
+
+```bash
+python3 -m dashboard --host 0.0.0.0 --port 8080 --cameras
+```
+
+`config/camera.yaml` maps two ZED cameras to `front` and `left`, and the ZED Mini to `wrist`. Verify all three serial numbers before starting. The dashboard acquires the cameras exclusively, so stop another `jetson.vla_client` camera process first; the robot motion safety workflow is unchanged.
+
 Open `http://192.168.50.72:8080`. For SSH-only access, bind to localhost and forward the port:
 
 ```bash
@@ -75,11 +83,12 @@ Logs default to `dashboard/logs/motion_audit.jsonl`; override with `--audit-file
 ## API
 
 - `GET /api/status`: live server status, seven joint positions, dashboard permission and limits.
+- `GET /api/cameras`: one synchronized JPEG snapshot containing the `front`, `left`, and `wrist` views plus serial, model and timestamp metadata.
 - `POST /api/preview`: validate and preview one relative joint displacement.
 - `POST /api/execute`: consume a valid preview with `confirmation: "EXECUTE"` and execute only after fresh revalidation.
 - `GET /api/events`: recent in-process audit events.
 
-The implementation is separated into `app.py` (HTTP/UI), `service.py` (workflow and safety orchestration), `audit.py` (recording), and `static/` (browser UI). Future camera frames, inference controls and movement-style providers can be added as separate dashboard adapters without changing the robot workflow.
+The implementation is separated into `app.py` (HTTP/UI), `service.py` (workflow and safety orchestration), `cameras.py` (thread-safe three-camera snapshots), `audit.py` (recording), and `static/` (browser UI). Future camera frames, inference controls and movement-style providers can be added as separate dashboard adapters without changing the robot workflow.
 
 ## Mock integration tests
 

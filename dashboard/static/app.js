@@ -2,6 +2,8 @@ const $ = (selector) => document.querySelector(selector);
 let activePlan = null;
 let currentStatus = null;
 let toastTimer = null;
+let pendingConnectionTarget = null;
+let connectionStates = {};
 
 const jointsNode = $('#joints');
 for (let index = 1; index <= 7; index += 1) {
@@ -37,6 +39,93 @@ function modeDescription(mode) {
   return '机器人模式未被识别。';
 }
 
+function renderConnection(target, state) {
+  const card = $(`#${target}-connection-card`);
+  card.className = `service-card ${state.connected ? 'online' : 'offline'}`;
+  $(`#${target}-connection-state`).textContent = state.connected ? '已连接' : '未连接';
+  $(`#${target}-connection-endpoint`).textContent = `${state.host}:${state.port}`;
+  let detail = state.connected ? `延迟 ${state.latency_ms.toFixed(1)} ms` : (state.error || '服务不可达');
+  if (target === 'robot' && state.connected) {
+    detail += ` · ${state.mode || 'unknown'} · 控制器 ${state.controller_status || 'unknown'}`;
+  }
+  $(`#${target}-connection-detail`).textContent = detail;
+}
+
+async function refreshConnections(showMessage = false) {
+  try {
+    const states = await api('/api/connections');
+    connectionStates = states;
+    renderConnection('inference', states.inference);
+    renderConnection('robot', states.robot);
+    const both = states.inference.connected && states.robot.connected;
+    $('#connection').className = `connection ${both ? 'online' : 'offline'}`;
+    $('#connection b').textContent = both ? '全部服务在线' : '部分连接中断';
+    if (showMessage) notify(both ? 'RTX 推理服务与 Robot Server 均已连接。' : '连接探测完成，仍有服务不可达。', !both);
+    return states;
+  } catch (error) {
+    $('#connection').className = 'connection offline';
+    $('#connection b').textContent = '连接探测失败';
+    if (showMessage) notify(error.message, true);
+    return null;
+  }
+}
+
+function openLoginDialog(target) {
+  pendingConnectionTarget = target;
+  const state = connectionStates[target];
+  $('#ssh-title').textContent = target === 'inference' ? '连接 RTX 推理服务' : '连接 Panda2018 Robot Server';
+  $('#ssh-host').value = state?.host || '';
+  $('#ssh-username').value = state?.ssh_user || '';
+  $('#ssh-password').value = '';
+  $('#ssh-restart').checked = target === 'inference';
+  $('#model-mode-field').classList.toggle('hidden', target !== 'inference');
+  $('#ssh-model-mode').value = 'rdt';
+  $('#ssh-message').className = 'ssh-message hidden';
+  $('#ssh-safety').textContent = target === 'robot'
+    ? '连接后只启动 mock 模式；不会连接 libfranka，也不会执行物理运动。密码仅用于本次连接，不会保存。'
+    : '连接后通过 SSH 启动 RTX 推理服务。密码仅用于本次连接，不会保存。';
+  $('#ssh-dialog').showModal();
+  setTimeout(() => $('#ssh-password').focus(), 0);
+}
+
+async function connectService() {
+  const target = pendingConnectionTarget;
+  if (!target) return;
+  const button = $('#ssh-submit');
+  button.disabled = true;
+  button.textContent = '正在连接并启动…';
+  $('#ssh-message').className = 'ssh-message hidden';
+  try {
+    const password = $('#ssh-password').value;
+    const state = await api(`/api/connections/${target}/connect`, {
+      method: 'POST',
+      body: JSON.stringify({
+        host: $('#ssh-host').value.trim(),
+        username: $('#ssh-username').value.trim(),
+        password,
+        restart: $('#ssh-restart').checked,
+        model_mode: target === 'inference' ? $('#ssh-model-mode').value : null,
+      }),
+    });
+    renderConnection(target, state);
+    notify(state.connected ? `${state.label} 连接成功。` : `${state.label} 不可达：${state.error || '未知错误'}`, !state.connected);
+    if (state.connected) {
+      $('#ssh-dialog').close();
+      if (target === 'robot') await refreshStatus();
+    } else {
+      $('#ssh-message').textContent = state.error || '远端服务未启动';
+      $('#ssh-message').className = 'ssh-message error';
+    }
+  } catch (error) {
+    $('#ssh-message').textContent = error.message;
+    $('#ssh-message').className = 'ssh-message error';
+  } finally {
+    $('#ssh-password').value = '';
+    button.disabled = false;
+    button.textContent = '连接并启动服务';
+  }
+}
+
 async function refreshStatus() {
   try {
     const data = await api('/api/status');
@@ -68,10 +157,8 @@ async function refreshStatus() {
     if (activePlan) updateExecuteButton();
   } catch (error) {
     currentStatus = null;
-    $('#connection').className = 'connection offline';
-    $('#connection b').textContent = '连接中断';
     $('#mode-heading').textContent = 'Robot Server 离线';
-    $('#mode-description').textContent = '无法连接 Panda2018 Robot Server。请检查网络、服务进程和端口 9000。';
+    $('#mode-description').textContent = 'Panda2018 Robot Server 未连接。请点击上方“连接 / 重试”按钮。';
   }
 }
 
@@ -149,18 +236,96 @@ async function refreshEvents() {
   }
 }
 
+async function refreshCameras() {
+  try {
+    const snapshot = await api('/api/cameras');
+    const capturedAt = snapshot.captured_at_ns ? snapshot.captured_at_ns / 1000000 : null;
+    snapshot.views.forEach((view) => {
+      const card = $(`.camera-card[data-camera="${view.id}"]`);
+      const image = $(`#camera-${view.id}`);
+      if (!card || !image) return;
+      image.src = `data:image/jpeg;base64,${view.image}`;
+      image.alt = `${view.label} ${view.model} 实时画面`;
+      card.querySelector('.camera-overlay').classList.add('hidden');
+      card.querySelector('.camera-role').textContent = view.label;
+      card.querySelector('.camera-caption strong').textContent = snapshot.live ? 'LIVE' : 'SYNTH';
+      card.querySelector('.camera-caption em').textContent = view.model;
+      const serial = view.serial_number == null ? '合成' : view.serial_number;
+      const cameraTime = capturedAt == null ? '—' : new Date(capturedAt).toLocaleTimeString('zh-CN');
+      card.querySelector('.camera-meta').textContent = `序列号 ${serial} · 采样 ${cameraTime}`;
+    });
+    const status = $('#camera-status');
+    status.className = `camera-status ${snapshot.live ? 'online' : 'synthetic'}`;
+    status.innerHTML = `<i></i>${snapshot.live ? '3 路实时' : '合成预览'}`;
+    $('#camera-note').textContent = snapshot.live
+      ? '三台物理 ZED 相机已按配置序列号连接，画面约 2 Hz 刷新。'
+      : '当前为合成预览；在 Jetson 使用 python3 -m dashboard --cameras 可连接物理相机。';
+  } catch (error) {
+    $('#camera-status').className = 'camera-status offline';
+    $('#camera-status').innerHTML = '<i></i>采集异常';
+    $('#camera-note').textContent = `相机采集不可用：${error.message}`;
+  }
+  window.setTimeout(refreshCameras, 500);
+}
+
 document.querySelectorAll('.phase').forEach((button) => {
   button.addEventListener('click', () => {
     const phase = Number(button.dataset.phase);
     let target = $('.hero');
     if (phase === 2 || phase === 3) target = $('.command-panel');
-    if (phase >= 4) target = $('.roadmap');
+    if (phase === 4) target = $('#camera-panel');
+    if (phase === 5) target = $('.roadmap');
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
+});
+
+$('#inference-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = $('#run-inference');
+  button.disabled = true;
+  button.textContent = '采集并推理中…';
+  try {
+    const result = await api('/api/inference', {
+      method: 'POST',
+      body: JSON.stringify({ instruction: $('#instruction').value.trim() }),
+    });
+    const reply = result.reply;
+    $('#inference-result').classList.remove('hidden');
+    $('#inference-mode').textContent = `模型 ${reply.model_mode}`;
+    $('#inference-latency').textContent = `往返 ${result.round_trip_ms.toFixed(1)} ms`;
+    $('#inference-horizon').textContent = `Horizon ${reply.horizon}`;
+    $('#action-chunk').textContent = JSON.stringify(result.actions, null, 2);
+    $('#inference-meta').textContent = `请求 ${result.id} · 相机 ${JSON.stringify(result.camera_serials)} · 已验证 ${reply.action_semantics} · 未执行机器人动作`;
+    notify('三路相机数据推理完成，已返回 action chunk。');
+  } catch (error) {
+    notify(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = '发送相机数据并运行推理';
+  }
+});
+
+document.querySelectorAll('[data-connect]').forEach((button) => {
+  button.addEventListener('click', () => openLoginDialog(button.dataset.connect));
+});
+$('#ssh-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  await connectService();
+});
+$('#ssh-close').addEventListener('click', () => $('#ssh-dialog').close());
+$('#ssh-cancel').addEventListener('click', () => $('#ssh-dialog').close());
+$('#connect-all').addEventListener('click', async () => {
+  $('#connect-all').disabled = true;
+  await refreshConnections(true);
+  $('#connect-all').disabled = false;
+  refreshStatus();
 });
 
 $('#refresh-events').addEventListener('click', refreshEvents);
 refreshStatus();
 refreshEvents();
+refreshCameras();
+refreshConnections();
 setInterval(refreshStatus, 1000);
 setInterval(refreshEvents, 5000);
+setInterval(refreshConnections, 5000);

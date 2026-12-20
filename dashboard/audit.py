@@ -1,5 +1,7 @@
 """Bounded in-memory and JSON-lines audit logging for dashboard actions."""
 
+from __future__ import annotations
+
 from collections import deque
 import json
 from pathlib import Path
