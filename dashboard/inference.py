@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from typing import Any
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
 from common import config, joints
@@ -39,7 +40,11 @@ class DashboardInferenceService:
         }
         url = f"http://{self.network['server_ip']}:{self.network['port']}/infer"
         network_started = time.monotonic()
-        reply = infer(self.http, url, observation, float(self.network["timeout_s"]))
+        try:
+            reply = infer(self.http, url, observation, float(self.network["timeout_s"]))
+        except HTTPError as exc:
+            detail = exc.read(65536).decode(errors="replace")
+            raise RuntimeError(f"RTX returned HTTP {exc.code}: {detail}") from exc
         round_trip_ms = (time.monotonic() - network_started) * 1000.0
         buffer = ActionBuffer(reply, observation["id"], started, self.robot_cfg)
         first_action = buffer.pop()
