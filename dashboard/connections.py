@@ -54,8 +54,8 @@ class ConnectionProbe:
             raise ValueError("invalid SSH username")
         if not password:
             raise ValueError("SSH password is required")
-        if model_mode not in (None, "mock", "rdt"):
-            raise ValueError("model_mode must be mock or rdt")
+        if model_mode not in (None, "mock", "rdt", "pickcube"):
+            raise ValueError("model_mode must be mock, rdt or pickcube")
         if target == "robot" and model_mode is not None:
             raise ValueError("model_mode is only supported for inference")
 

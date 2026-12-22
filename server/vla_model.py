@@ -3,6 +3,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import threading
 
 import numpy as np
 import yaml
@@ -418,6 +419,148 @@ class ManiWaysRDTModel:
         return deltas.tolist()
 
 
+class PickCubeModel:
+    """Adapter for the checkpoint-bound policy supplied in inference_code."""
+
+    mode = "pickcube"
+    action_semantics = "joint_delta_rad"
+    horizon = 64
+    action_step_s = 0.05
+
+    _VIEW_MAP = {
+        "external": "front",
+        "wrist": "wrist",
+        "external_top": "left",
+    }
+
+    def __init__(self, model_config):
+        self.device = model_config.get("device", "cuda:0")
+        self.source_path = Path(model_config["source_path"]).expanduser().resolve()
+        self.checkpoint_path = Path(model_config["checkpoint_path"]).expanduser().resolve()
+        self.weights = model_config.get("weights", "ema")
+        self.vision_path = model_config.get("vision_path")
+        self.training_artifacts = model_config.get("training_artifacts")
+        self.precision = model_config.get("precision", "fp32")
+        self.next_seed = int(model_config.get("initial_seed", 0))
+        self.lock = threading.Lock()
+        self.policy = self._load_policy()
+        self.native_image_size = tuple(
+            getattr(self.policy, "native_image_size", (384, 384))
+        )
+        expected_instruction = self.policy.manifest.get("instruction")
+        if not isinstance(expected_instruction, str) or not expected_instruction:
+            raise ModelConfigurationError("PickCube checkpoint instruction is missing")
+        self.expected_instruction = expected_instruction
+        self.horizon = 64
+
+    def _load_policy(self):
+        if not self.source_path.is_dir():
+            raise ModelConfigurationError(
+                f"PickCube inference source is missing: {self.source_path}"
+            )
+        if not self.checkpoint_path.is_dir():
+            raise ModelConfigurationError(
+                f"PickCube checkpoint is missing: {self.checkpoint_path}"
+            )
+        source = str(self.source_path)
+        if source in sys.path:
+            sys.path.remove(source)
+        sys.path.insert(0, source)
+        try:
+            module = importlib.import_module("eval_sim.pickcube_policy")
+        except ImportError as exc:
+            raise ModelConfigurationError(
+                f"PickCube inference dependencies are unavailable: {exc}"
+            ) from exc
+        policy_type = getattr(module, "PickCubePolicy", None)
+        if not callable(getattr(policy_type, "from_pretrained", None)):
+            raise ModelConfigurationError(
+                "PickCube source must expose PickCubePolicy.from_pretrained"
+            )
+        options = {
+            "weights": self.weights,
+            "device": self.device,
+            "precision": self.precision,
+        }
+        if self.vision_path:
+            options["vision_path"] = Path(self.vision_path).expanduser().resolve()
+        if self.training_artifacts:
+            options["training_artifacts"] = Path(
+                self.training_artifacts
+            ).expanduser().resolve()
+        try:
+            return policy_type.from_pretrained(self.checkpoint_path, **options)
+        except Exception as exc:
+            raise ModelConfigurationError(f"PickCube policy initialization failed: {exc}") from exc
+
+    def _prepare_frames(self, frame):
+        if not isinstance(frame, dict) or set(frame) != {"front", "left", "wrist"}:
+            raise ModelInferenceError("PickCube requires front, left, and wrist images")
+        width, height = self.native_image_size[1], self.native_image_size[0]
+        prepared = {}
+        for policy_view, protocol_view in self._VIEW_MAP.items():
+            image = np.asarray(frame[protocol_view])
+            if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
+                raise ModelInferenceError(
+                    f"PickCube camera {protocol_view} must be uint8 RGB"
+                )
+            if image.shape[:2] != (height, width):
+                image = __import__("cv2").resize(
+                    image, (width, height), interpolation=__import__("cv2").INTER_AREA
+                )
+            prepared[policy_view] = np.ascontiguousarray(image)
+        return prepared
+
+    @staticmethod
+    def _absolute_to_deltas(actions, q):
+        values = np.asarray(actions, dtype=np.float64)
+        if values.shape != (64, 8):
+            raise ModelInferenceError(
+                f"PickCube policy returned {values.shape}; expected (64, 8)"
+            )
+        if not np.isfinite(values).all():
+            raise ModelInferenceError("PickCube policy returned non-finite actions")
+        targets = values[:, :7]
+        previous = np.asarray(q, dtype=np.float64)
+        deltas = np.empty_like(targets)
+        for index, target in enumerate(targets):
+            deltas[index] = target - previous
+            previous = target
+        return deltas.tolist()
+
+    def predict(
+        self,
+        images,
+        q,
+        instruction,
+        camera_metadata=None,
+        image_history=None,
+        gripper_position_m=None,
+    ):
+        if instruction != self.expected_instruction:
+            raise ModelInferenceError(
+                "PickCube checkpoint only supports the training instruction: "
+                f"{self.expected_instruction}"
+            )
+        if gripper_position_m is None or not math.isfinite(gripper_position_m):
+            raise ModelInferenceError(
+                "PickCube mode requires a measured gripper_position_m"
+            )
+        if image_history is None or len(image_history) != 2:
+            raise ModelInferenceError("PickCube mode requires two image-history frames")
+        qpos = np.asarray([*q, gripper_position_m, gripper_position_m], dtype=np.float64)
+        current = self._prepare_frames(images)
+        previous = self._prepare_frames(image_history[0])
+        with self.lock:
+            self.policy.reset(self.next_seed)
+            self.next_seed += 1
+            try:
+                actions = self.policy.predict(qpos, previous, current)
+            except Exception as exc:
+                raise ModelInferenceError(f"PickCube inference failed: {exc}") from exc
+        return self._absolute_to_deltas(actions, q)
+
+
 def create_model(model_config=None):
     model_config = model_config or config("model")
     mode = model_config.get("mode", "mock")
@@ -425,4 +568,6 @@ def create_model(model_config=None):
         return VLAModel()
     if mode == "rdt":
         return ManiWaysRDTModel(model_config)
+    if mode == "pickcube":
+        return PickCubeModel(model_config.get("pickcube", model_config))
     raise ModelConfigurationError(f"unknown model mode: {mode}")

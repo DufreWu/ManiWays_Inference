@@ -40,3 +40,17 @@ output:
   controller_action: joint_delta_rad
   action_dimensions: 7
   gripper_output_index: 7
+
+# Colleague checkpoint runtime. The supplied inference_code directory contains
+# code only; checkpoint_path must point to a complete checkpoint bundle.
+pickcube:
+  source_path: /home/chenwu/Downloads/inference_code
+  checkpoint_path: /home/tiers/models/rdt/A028-K4
+  weights: ema
+  device: cuda:1
+  precision: fp32
+  training_artifacts: /home/chenwu/Downloads/inference_code/artifact_sha256.txt
+  # Set only when a verified local SigLIP snapshot should be used instead of
+  # the frozen Hugging Face snapshot recorded by the checkpoint.
+  vision_path:
+  initial_seed: 0

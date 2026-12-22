@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 import cv2
@@ -28,6 +29,7 @@ from server.vla_model import (
     ModelInferenceError,
     ModelConfigurationError,
     ManiWaysRDTModel,
+    PickCubeModel,
     create_model,
 )
 
@@ -388,3 +390,52 @@ class Pipeline(unittest.TestCase):
             server.shutdown()
             server.server_close()
             backend.close()
+
+    def test_pickcube_adapter_protocol(self):
+        class FakePolicy:
+            native_image_size = (4, 4)
+            manifest = {"instruction": "fixed checkpoint instruction"}
+
+            def __init__(self):
+                self.reset_seed = None
+                self.call = None
+
+            def reset(self, seed):
+                self.reset_seed = seed
+
+            def predict(self, qpos, previous, current):
+                self.call = (np.array(qpos), previous, current)
+                actions = np.zeros((64, 8), dtype=np.float32)
+                actions[:, :7] = np.arange(1, 65, dtype=np.float32)[:, None] * 0.001
+                return actions
+
+        fake = FakePolicy()
+        with patch.object(PickCubeModel, "_load_policy", return_value=fake):
+            model = PickCubeModel({
+                "source_path": "/unused",
+                "checkpoint_path": "/unused",
+                "initial_seed": 7,
+            })
+        frame = {
+            "front": np.full((2, 3, 3), 1, dtype=np.uint8),
+            "left": np.full((2, 3, 3), 2, dtype=np.uint8),
+            "wrist": np.full((2, 3, 3), 3, dtype=np.uint8),
+        }
+        output = model.predict(
+            frame,
+            [0.0] * 7,
+            fake.manifest["instruction"],
+            image_history=[frame, frame],
+            gripper_position_m=0.04,
+        )
+        self.assertEqual(fake.reset_seed, 7)
+        np.testing.assert_allclose(fake.call[0][-2:], [0.04, 0.04])
+        self.assertEqual(set(fake.call[1]), {"external", "wrist", "external_top"})
+        self.assertEqual(fake.call[2]["external"].shape, (4, 4, 3))
+        self.assertEqual(fake.call[2]["external_top"][0, 0, 0], 2)
+        self.assertEqual(len(output), 64)
+        np.testing.assert_allclose(output[0], [0.001] * 7, atol=1e-7)
+        np.testing.assert_allclose(output[1], [0.001] * 7, atol=1e-7)
+        with self.assertRaises(ModelInferenceError):
+            model.predict(frame, [0.0] * 7, "wrong", image_history=[frame, frame],
+                          gripper_position_m=0.04)

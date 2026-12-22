@@ -24,6 +24,32 @@ pip install -r requirements.txt
 ```
 
 FastAPI, Uvicorn and HTTPX are included in the updated requirements for serving and testing.
+On the RTX inference host, install the model-server dependencies separately:
+
+```bash
+pip install -r requirements-server.txt
+```
+
+## Colleague PickCube model
+
+The dashboard supports the colleague inference bundle as model mode `pickcube`. The bundle is code-only, so the RTX host must provide all of the following:
+
+- `config/model.yaml` → `pickcube.source_path`: the supplied `inference_code` directory.
+- `pickcube.checkpoint_path`: a complete checkpoint containing weights, `training_state.json`, and `data_contract/`.
+- `pickcube.training_artifacts`: the original `artifact_sha256.txt`, included in the supplied bundle.
+- The exact SigLIP snapshot recorded by the training artifacts, either available in the configured Hugging Face cache or supplied as `pickcube.vision_path`.
+
+The policy requires a 9-D state (seven joints plus both finger positions). The dashboard builds it from robot joint state and duplicates the configured/measured scalar gripper position for the two mimic fingers. Camera views are mapped as `front → external`, `left → external_top`, and `wrist → wrist`, then resized to the checkpoint's native square resolution.
+
+This checkpoint accepts only its frozen training instruction. Read it from the loaded checkpoint's `data_contract/manifest.json` and enter that exact text in the dashboard; arbitrary instructions are rejected by the inference server.
+
+The colleague policy returns 64 absolute `(arm + gripper)` actions. The server drops the unsupported gripper output and converts the seven absolute arm targets into consecutive relative joint deltas for the existing safe dashboard protocol. Dashboard inference remains preview-only and does not execute robot motion.
+
+Select **同事 PickCube 模型** in the RTX connection dialog, or set `mode: pickcube` before starting the inference server:
+
+```bash
+python3 -m server.inference_server
+```
 
 ## Deploy on Jetson
 
