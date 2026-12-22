@@ -125,9 +125,9 @@
               <div class="preview-title"><span>目标已验证</span><b id="preview-badge">DRY RUN</b></div>
               <p id="preview-summary"></p>
               <div id="target-joints" class="target-values"></div>
-              <label class="confirm-field">操作员确认
-                <input id="confirmation" type="text" autocomplete="off" placeholder="准确输入 EXECUTE">
-              </label>
+              <div class="confirm-field">
+                <button id="confirm-action" class="secondary" type="button">点击确认本次动作</button>
+              </div>
               <button id="execute" class="danger" type="button" disabled>执行已验证动作</button>
               <p class="safety-note">确认后会重新读取关节、模式和运动权限，并生成新的 Robot Server 一次性命令。</p>
             </div>
@@ -165,8 +165,7 @@
             <span class="read-only">NO MOTION</span>
           </div>
           <form id="inference-form" class="inference-form">
-            <label>任务指令<input id="instruction" type="text" value="Hold position" required></label>
-            <label>任务指令<input id="instruction" type="text" value="Pick up the cube, move it to the green airborne target, and hold it still." required></label>
+            <label>任务指令<input id="instruction" type="text" value="Pick up the cube, move it to the green airborne target, and hold it still." readonly required></label>
             <button id="run-inference" class="secondary" type="submit">发送相机数据并运行推理</button>
           </form>
           <div id="inference-result" class="inference-result hidden">
@@ -211,6 +210,6 @@
       <div class="dialog-actions"><button id="ssh-cancel" class="icon-button" type="button">取消</button><button id="ssh-submit" class="secondary" type="submit">连接并启动服务</button></div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=7" defer></script>
+  <script src="/static/app.js?v=8" defer></script>
 </body>
 </html>

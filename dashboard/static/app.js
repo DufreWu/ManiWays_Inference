@@ -1,6 +1,8 @@
 const $ = (selector) => document.querySelector(selector);
+const CHECKPOINT_INSTRUCTION = 'Pick up the cube, move it to the green airborne target, and hold it still.';
 let activePlan = null;
 let currentStatus = null;
+let actionConfirmed = false;
 let toastTimer = null;
 let pendingConnectionTarget = null;
 let connectionStates = {};
@@ -163,17 +165,18 @@ async function refreshStatus() {
 }
 
 function updateExecuteButton() {
-  const confirmed = $('#confirmation').value === 'EXECUTE';
-  const enabled = confirmed && activePlan && currentStatus && currentStatus.dashboard_motion_enabled;
+  const enabled = actionConfirmed && activePlan && currentStatus && currentStatus.dashboard_motion_enabled;
   $('#execute').disabled = !enabled;
 }
 
 function renderPreview(plan) {
   activePlan = plan;
+  actionConfirmed = false;
   $('#preview').classList.remove('hidden');
   $('#preview-summary').textContent = `J${plan.joint}：${plan.before_q[plan.joint - 1].toFixed(6)} → ${plan.target_q[plan.joint - 1].toFixed(6)} rad，位移 ${plan.displacement >= 0 ? '+' : ''}${plan.displacement.toFixed(6)} rad，轨迹 ${plan.duration_s.toFixed(2)} s。`;
   $('#target-joints').innerHTML = plan.target_q.map((value, index) => `<span>J${index + 1}<b>${value.toFixed(6)}</b></span>`).join('');
-  $('#confirmation').value = '';
+  $('#confirm-action').textContent = '点击确认本次动作';
+  $('#confirm-action').disabled = false;
   $('#preview-badge').textContent = plan.dashboard_motion_enabled ? '等待操作员确认' : '已验证 · 不执行';
   updateExecuteButton();
 }
@@ -202,17 +205,26 @@ $('#preview-form').addEventListener('submit', async (event) => {
   }
 });
 
-$('#confirmation').addEventListener('input', updateExecuteButton);
-$('#execute').addEventListener('click', async () => {
+$('#confirm-action').addEventListener('click', () => {
   if (!activePlan) return;
+  actionConfirmed = true;
+  $('#confirm-action').textContent = '本次动作已确认';
+  $('#confirm-action').disabled = true;
+  $('#preview-badge').textContent = '已确认 · 等待执行';
+  updateExecuteButton();
+});
+
+$('#execute').addEventListener('click', async () => {
+  if (!activePlan || !actionConfirmed) return;
   $('#execute').disabled = true;
   try {
     const result = await api('/api/execute', {
       method: 'POST',
-      body: JSON.stringify({ plan_id: activePlan.plan_id, confirmation: $('#confirmation').value }),
+      body: JSON.stringify({ plan_id: activePlan.plan_id, confirmation: 'EXECUTE' }),
     });
     notify(`运动执行并验证完成。最大位置误差 ${result.max_error_rad.toExponential(3)} rad。`);
     activePlan = null;
+    actionConfirmed = false;
     $('#preview').classList.add('hidden');
     await Promise.all([refreshStatus(), refreshEvents()]);
   } catch (error) {
@@ -287,7 +299,7 @@ $('#inference-form').addEventListener('submit', async (event) => {
   try {
     const result = await api('/api/inference', {
       method: 'POST',
-      body: JSON.stringify({ instruction: $('#instruction').value.trim() }),
+      body: JSON.stringify({ instruction: CHECKPOINT_INSTRUCTION }),
     });
     const reply = result.reply;
     $('#inference-result').classList.remove('hidden');
@@ -295,8 +307,13 @@ $('#inference-form').addEventListener('submit', async (event) => {
     $('#inference-latency').textContent = `往返 ${result.round_trip_ms.toFixed(1)} ms`;
     $('#inference-horizon').textContent = `Horizon ${reply.horizon}`;
     $('#action-chunk').textContent = JSON.stringify(result.actions, null, 2);
-    $('#inference-meta').textContent = `请求 ${result.id} · 相机 ${JSON.stringify(result.camera_serials)} · 已验证 ${reply.action_semantics} · 未执行机器人动作`;
-    notify('三路相机数据推理完成，已返回 action chunk。');
+    $('#inference-meta').textContent = `请求 ${result.id} · 相机 ${JSON.stringify(result.camera_serials)} · ${result.safety_message} · 未执行机器人动作`;
+    notify(
+      result.safety_valid
+        ? 'RDT 三路相机推理完成，action chunk 通过动作上限检查。'
+        : `RDT 推理完成，但动作被安全拦截：${result.safety_message}`,
+      !result.safety_valid,
+    );
   } catch (error) {
     notify(error.message, true);
   } finally {

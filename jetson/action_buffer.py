@@ -24,8 +24,19 @@ class ActionBuffer:
             raise ValueError("trajectory duration must be positive")
         self.action_interval_s = interval
         self.queue = deque(joints(a) for a in actions)
-        if any(abs(x) > cfg["max_delta_rad"] for a in self.queue for x in a):
-            raise ValueError("joint delta exceeds limit")
+        limit = float(cfg["max_delta_rad"])
+        violations = [
+            (abs(value), step, joint, value)
+            for step, action in enumerate(self.queue)
+            for joint, value in enumerate(action)
+            if abs(value) > limit
+        ]
+        if violations:
+            magnitude, step, joint, value = max(violations)
+            raise ValueError(
+                f"joint delta exceeds limit: step={step}, J{joint + 1}={value:.6f} rad, "
+                f"abs={magnitude:.6f} rad, limit={limit:.6f} rad"
+            )
         self.deadline = started + cfg["max_age_s"]
 
     def pop(self):

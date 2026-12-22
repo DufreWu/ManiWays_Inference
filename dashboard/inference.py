@@ -46,8 +46,18 @@ class DashboardInferenceService:
             detail = exc.read(65536).decode(errors="replace")
             raise RuntimeError(f"RTX returned HTTP {exc.code}: {detail}") from exc
         round_trip_ms = (time.monotonic() - network_started) * 1000.0
-        buffer = ActionBuffer(reply, observation["id"], started, self.robot_cfg)
-        first_action = buffer.pop()
+        safety_valid = True
+        safety_message = "Action chunk satisfies robot joint-delta limit"
+        try:
+            buffer = ActionBuffer(reply, observation["id"], started, self.robot_cfg)
+            first_action = buffer.pop()
+        except ValueError as exc:
+            message = str(exc)
+            if not message.startswith("joint delta exceeds limit:"):
+                raise
+            safety_valid = False
+            safety_message = message
+            first_action = reply["actions"][0]
         return {
             "id": observation["id"],
             "instruction": instruction,
@@ -62,4 +72,6 @@ class DashboardInferenceService:
             "reply": reply,
             "actions": reply.get("actions"),
             "first_action": first_action,
+            "safety_valid": safety_valid,
+            "safety_message": safety_message,
         }

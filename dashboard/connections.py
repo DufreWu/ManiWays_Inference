@@ -32,7 +32,16 @@ class ConnectionProbe:
     def all(self) -> dict[str, Any]:
         return {name: self.probe(name) for name in ("inference", "robot")}
 
-    def login(self, target: str, host: str, username: str, password: str, *, restart: bool = False) -> dict[str, Any]:
+    def login(
+        self,
+        target: str,
+        host: str,
+        username: str,
+        password: str,
+        *,
+        restart: bool = False,
+        model_mode: str | None = None,
+    ) -> dict[str, Any]:
         self._target(target)
         try:
             address = ipaddress.ip_address(host)
@@ -134,7 +143,7 @@ fi
             password = ""
             raise
 
-        deadline = time.monotonic() + 6.0
+        deadline = time.monotonic() + 90.0
         while True:
             state = self.probe(target, host)
             if state["connected"]:

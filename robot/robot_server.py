@@ -59,13 +59,21 @@ class ControllerBridge:
         )
 
     def _request(self, command):
-        if self.process.poll() is not None:
-            raise RuntimeError("controller exited: " + self.process.stderr.read().strip())
+        exit_code = self.process.poll()
+        if exit_code is not None:
+            error = self.process.stderr.read().strip() or "no stderr output"
+            raise RuntimeError(
+                f"controller exited with code {exit_code}: {error}"
+            )
         self.process.stdin.write(command + "\n")
         self.process.stdin.flush()
         line = self.process.stdout.readline().strip()
         if not line:
-            raise RuntimeError("controller closed unexpectedly")
+            exit_code = self.process.wait(timeout=1)
+            error = self.process.stderr.read().strip() or "no stderr output"
+            raise RuntimeError(
+                f"controller closed unexpectedly (exit code {exit_code}): {error}"
+            )
         return line
 
     def state(self):
@@ -271,11 +279,14 @@ class Handler(BaseHTTPRequestHandler):
         return joints(action), duration
 
     def do_GET(self):
-        if self.path == "/state":
-            return self._json(200, self.server.backend.state())
-        if self.path in ("/status", "/health"):
-            return self._json(200, self.server.backend.status())
-        self._json(404, {"error": "unknown endpoint"})
+        try:
+            if self.path == "/state":
+                return self._json(200, self.server.backend.state())
+            if self.path in ("/status", "/health"):
+                return self._json(200, self.server.backend.status())
+            self._json(404, {"error": "unknown endpoint"})
+        except Exception as exc:
+            self._json(503, {"error": f"robot controller unavailable: {exc}"})
 
     def do_POST(self):
         try:

@@ -1,6 +1,7 @@
 """HTTP/JSON client for the Panda2018 robot service."""
 
 import json
+import http.client
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -29,6 +30,8 @@ class RobotClient:
             raise RobotClientError(f"robot server {path} failed ({exc.code}): {detail}") from exc
         except (URLError, TimeoutError, json.JSONDecodeError) as exc:
             raise RobotClientError(f"robot server {path} failed: {exc}") from exc
+        except (http.client.RemoteDisconnected, ConnectionError, OSError) as exc:
+            raise RobotClientError(f"robot server {path} connection lost: {exc}") from exc
 
     def state(self):
         result = self._request("GET", "/state")
