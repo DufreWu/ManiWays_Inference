@@ -4,11 +4,8 @@ from contextlib import closing
 import json
 from urllib.request import Request, build_opener, ProxyHandler
 
-from common import config
-from .action_buffer import ActionBuffer
-from .camera_capture import Cameras
-from .observation_manager import observe
-from .robot_client import RobotClient
+from common import config, ROOT
+import yaml
 
 
 def infer(http, url, observation, timeout_s):
@@ -16,6 +13,19 @@ def infer(http, url, observation, timeout_s):
                       {"Content-Type": "application/json"})
     with http.open(request, timeout=timeout_s) as response:
         return json.loads(response.read(65536))
+
+
+def _inference_timeout(http, inference_url, default):
+    status_url = inference_url.rsplit("/infer", 1)[0] + "/status"
+    try:
+        with http.open(Request(status_url), timeout=0.5) as response:
+            payload = json.loads(response.read(65536))
+        if payload.get("model_mode") != "standard-rdt-1b":
+            return default
+        cfg = yaml.safe_load((ROOT / "config" / "model_standard_rdt.yaml").read_text())
+        return float(cfg.get("inference", {}).get("http_timeout_s", 120.0))
+    except Exception:
+        return default
 
 
 def main():
@@ -44,6 +54,7 @@ def main():
     robot_host = "127.0.0.1" if args.local else net["robot_server_ip"]
     inference_url = f"http://{inference_host}:{net['port']}/infer"
     http = build_opener(ProxyHandler({}))
+    inference_timeout = _inference_timeout(http, inference_url, net["timeout_s"])
     robot_client = RobotClient(robot_host, net["robot_server_port"],
                                min(float(net["timeout_s"]),
                                    float(net["robot_timeout_s"])))
@@ -64,7 +75,21 @@ def main():
             obs["image_history"] = ([obs["images"], obs["images"]]
                                       if len(image_history) == 1
                                       else list(image_history))
-            reply = infer(http, inference_url, obs, net["timeout_s"])
+            reply = infer(http, inference_url, obs, inference_timeout)
+            if reply.get("model_mode") == "standard-rdt-1b":
+                if not args.dry_run:
+                    raise ValueError("standard RDT benchmark requires --dry-run")
+                actions = reply.get("actions")
+                if reply.get("id") != obs["id"] or not isinstance(actions, list) or not actions:
+                    raise ValueError("invalid standard RDT benchmark response")
+                first = actions[0]
+                if not isinstance(first, list) or len(first) != 7:
+                    raise ValueError("invalid standard RDT benchmark action")
+                max_delta = max((abs(float(value)), index + 1, float(value))
+                                for index, value in enumerate(first))
+                print("standard-rdt-1b", obs["id"], "q", obs["q"], "first_delta", first,
+                      "max_delta", max_delta, "executed", False, flush=True)
+                continue
             buffer = ActionBuffer(reply, obs["id"], started, robot)
             delta = buffer.pop()
             duration = float(robot["trajectory_duration_s"])
