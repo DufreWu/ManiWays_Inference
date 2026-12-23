@@ -54,6 +54,24 @@ class StandardRDTModel:
         self.seed = 0
 
         vision_path = training["arguments"]["pretrained_vision_encoder_name_or_path"]
+        configured_vision = cfg.get("inference", {}).get("vision_path")
+        if configured_vision:
+            vision_path = configured_vision
+        candidates = [
+            Path(vision_path).expanduser(),
+            Path(config("model")["vision"]["model_id"]).expanduser(),
+            reference.parent / "encoders" / "siglip-so400m-patch14-384",
+        ]
+        vision_files = ("config.json", "preprocessor_config.json", "model.safetensors")
+        local_vision = next(
+            (path for path in candidates if path.is_dir()
+             and all((path / name).is_file() for name in vision_files)),
+            None,
+        )
+        if local_vision is None:
+            searched = ", ".join(str(path) for path in candidates)
+            raise ValueError(f"Standard RDT benchmark requires a local SigLIP snapshot; searched: {searched}")
+        vision_path = str(local_vision.resolve())
         self.vision = SiglipVisionTower(vision_path, args=None).to(
             self.device, dtype=self.dtype
         ).eval().requires_grad_(False)
