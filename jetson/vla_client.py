@@ -2,6 +2,7 @@ import argparse
 from collections import deque
 from contextlib import closing
 import json
+import math
 from urllib.request import Request, build_opener, ProxyHandler
 
 from common import config, ROOT
@@ -42,6 +43,15 @@ def main():
                         help="require the robot server to be in hardware mode")
     parser.add_argument("--motion", action="store_true",
                         help="permit execution when the remote robot server is in hardware mode")
+    parser.add_argument("--vla-single-step", action="store_true",
+                        help="only preview/execute the first model action as one protected segment")
+    parser.add_argument("--vla-chunk", action="store_true",
+                        help="preview/execute one complete model-generated trajectory chunk")
+    parser.add_argument("--closed-loop", action="store_true",
+                        help="use rolling receding-horizon model execution windows")
+    parser.add_argument("--execution-window-steps", type=int,
+                        default=None,
+                        help="number of model steps committed per closed-loop window")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate actions without executing them")
     parser.add_argument("--steps", type=int, default=1)
@@ -51,6 +61,23 @@ def main():
         parser.error("hardware requires --cameras")
     if args.motion and args.dry_run:
         parser.error("--motion and --dry-run cannot be combined")
+    if args.vla_single_step and args.steps != 1:
+        parser.error("--vla-single-step requires --steps 1")
+    if args.vla_single_step and not args.hardware:
+        parser.error("--vla-single-step requires --hardware")
+    if args.vla_chunk and args.vla_single_step:
+        parser.error("--vla-chunk and --vla-single-step cannot be combined")
+    if args.vla_chunk and args.steps != 1:
+        parser.error("--vla-chunk requires --steps 1")
+    if args.vla_chunk and not args.hardware:
+        parser.error("--vla-chunk requires --hardware")
+    if args.closed_loop and not args.vla_chunk:
+        parser.error("--closed-loop requires --vla-chunk")
+    if args.closed_loop and args.motion:
+        parser.error("hardware --closed-loop execution is not enabled yet; use dry-run without --motion")
+    window_steps = args.execution_window_steps
+    if window_steps is not None and not 1 <= window_steps <= 64:
+        parser.error("--execution-window-steps must be between 1 and 64")
     if args.steps < 1:
         parser.error("steps must be positive")
 
@@ -70,8 +97,11 @@ def main():
         print("hardware server detected; actions will be validated only", flush=True)
     image_history = deque(maxlen=2)
 
+    print("VLA client: opening cameras", flush=True)
     with closing(Cameras(config("camera"), args.cameras)) as cameras:
+        print("VLA client: cameras ready", flush=True)
         for _ in range(args.steps):
+            print("VLA client: capturing observation", flush=True)
             started, obs = observe(
                 cameras, robot_client, args.instruction,
                 gripper_position_m=robot.get("gripper_position_m"),
@@ -80,7 +110,109 @@ def main():
             obs["image_history"] = ([obs["images"], obs["images"]]
                                       if len(image_history) == 1
                                       else list(image_history))
+            print("VLA client: requesting RTX inference", flush=True)
             reply = infer(http, inference_url, obs, inference_timeout)
+            print("VLA client: RTX inference complete", flush=True)
+            fresh_state = robot_client.state()
+            tolerance = float(robot["expected_state_tolerance_rad"])
+            if any(abs(float(a) - float(b)) > tolerance
+                    for a, b in zip(obs["q"], fresh_state["q"])):
+                 raise ValueError("robot state changed during inference")
+            if args.vla_single_step:
+                actions = reply.get("actions")
+                if reply.get("id") != obs["id"] or not isinstance(actions, list) or not actions:
+                    raise ValueError("invalid VLA single-step response")
+                first = actions[0]
+                if not isinstance(first, list) or len(first) != 7:
+                    raise ValueError("invalid VLA single-step action")
+                limit = float(robot["hardware_trajectory_max_delta_rad"])
+                max_delta = max((abs(float(value)), index + 1, float(value))
+                                for index, value in enumerate(first))
+                if max_delta[0] > limit:
+                    raise ValueError(
+                        f"VLA first step exceeds hardware trajectory limit: "
+                        f"J{max_delta[1]}={max_delta[2]:.6f} rad, limit={limit:.6f} rad"
+                    )
+                interval = reply.get("action_interval_s", robot["model_action_interval_s"])
+                print("VLA single-step proposed delta", first, "max", max_delta,
+                      "planned_from_state", fresh_state["state_id"], flush=True)
+                if not args.motion:
+                    plan = robot_client.validate_chunk(
+                        [first], interval, fresh_state["q"], fresh_state["state_id"])
+                    print(status["mode"], obs["id"], "chunk_steps", 1,
+                          "planned_duration_s", plan["duration_s"], "executed", False,
+                          flush=True)
+                    continue
+                print("WARNING: This requests PHYSICAL MOTION for one VLA action.")
+                try:
+                    confirmation = input("Type EXECUTE exactly to continue: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    confirmation = ""
+                if confirmation != "EXECUTE":
+                    print("Cancelled: no trajectory action was sent.", flush=True)
+                    continue
+                current = robot_client.state()
+                mode = robot_client.status()
+                if mode.get("mode") != "hardware" or not mode.get("motion_enabled"):
+                    raise ValueError("hardware motion permission changed after confirmation")
+                if any(abs(float(a) - float(b)) > tolerance
+                       for a, b in zip(fresh_state["q"], current["q"])):
+                    raise ValueError("robot state changed after VLA plan confirmation")
+                plan = robot_client.validate_chunk(
+                    [first], interval, current["q"], current["state_id"])
+                result = robot_client.execute_chunk(
+                    [first], interval, current["q"], current["state_id"], plan["command_id"])
+                print(status["mode"], obs["id"], "first_delta", first,
+                      "planned_duration_s", plan["duration_s"],
+                      "executed", result.get("executed", False), flush=True)
+                continue
+            if args.vla_chunk:
+                print("VLA client: validating full chunk", flush=True)
+                actions = reply.get("actions")
+                if reply.get("id") != obs["id"] or not isinstance(actions, list) or not actions:
+                    raise ValueError("invalid VLA chunk response")
+                interval = reply.get("action_interval_s", robot["model_action_interval_s"])
+                plan = robot_client.validate_chunk(
+                    actions, interval, fresh_state["q"], fresh_state["state_id"])
+                effective_steps = window_steps or int(
+                    robot.get("closed_loop_execution_window_steps", 20)
+                ) if args.closed_loop else len(actions)
+                committed_actions = actions[:effective_steps]
+                print("VLA chunk", obs["id"], "steps", len(actions),
+                      "window_steps", len(committed_actions),
+                      "planned_duration_s", plan["duration_s"],
+                      "target_q", plan["target_q"], "max_delta",
+                      max(abs(float(value)) for action in actions for value in action),
+                      flush=True)
+                if not args.motion:
+                    print(status["mode"], obs["id"], "chunk_steps", len(actions),
+                          "planned_duration_s", plan["duration_s"], "executed", False,
+                          flush=True)
+                    continue
+                print("WARNING: This requests PHYSICAL MOTION for one full VLA chunk.")
+                try:
+                    confirmation = input("Type EXECUTE exactly to continue: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    confirmation = ""
+                if confirmation != "EXECUTE":
+                    print("Cancelled: no VLA chunk was sent.", flush=True)
+                    continue
+                current = robot_client.state()
+                mode = robot_client.status()
+                if mode.get("mode") != "hardware" or not mode.get("motion_enabled"):
+                    raise ValueError("hardware motion permission changed after confirmation")
+                if any(abs(float(a) - float(b)) > tolerance
+                       for a, b in zip(fresh_state["q"], current["q"])):
+                    raise ValueError("robot state changed after VLA chunk confirmation")
+                current_plan = robot_client.validate_chunk(
+                    committed_actions, interval, current["q"], current["state_id"])
+                result = robot_client.execute_chunk(
+                    committed_actions, interval, current["q"], current["state_id"],
+                    current_plan["command_id"])
+                print(status["mode"], obs["id"], "chunk_steps", len(actions),
+                      "planned_duration_s", current_plan["duration_s"],
+                      "executed", result.get("executed", False), flush=True)
+                continue
             if reply.get("model_mode") == "standard-rdt-1b":
                 if not args.dry_run:
                     raise ValueError("standard RDT benchmark requires --dry-run")
@@ -90,10 +222,26 @@ def main():
                 first = actions[0]
                 if not isinstance(first, list) or len(first) != 7:
                     raise ValueError("invalid standard RDT benchmark action")
+                plan = robot_client.validate_chunk(
+                    actions, reply.get("action_interval_s", robot["model_action_interval_s"]),
+                    fresh_state["q"], fresh_state["state_id"],
+                )
                 max_delta = max((abs(float(value)), index + 1, float(value))
                                 for index, value in enumerate(first))
                 print("standard-rdt-1b", obs["id"], "q", obs["q"], "first_delta", first,
-                      "max_delta", max_delta, "executed", False, flush=True)
+                      "max_delta", max_delta, "planned_duration_s", plan["duration_s"],
+                      "executed", False, flush=True)
+                continue
+            if args.dry_run and reply.get("action_interval_s"):
+                actions = reply.get("actions")
+                if reply.get("id") != obs["id"] or not isinstance(actions, list) or not actions:
+                    raise ValueError("invalid trajectory response")
+                plan = robot_client.validate_chunk(
+                    actions, reply["action_interval_s"], fresh_state["q"], fresh_state["state_id"],
+                )
+                print(status["mode"], obs["id"], "chunk_steps", len(actions),
+                      "planned_duration_s", plan["duration_s"], "executed", False,
+                      flush=True)
                 continue
             buffer = ActionBuffer(reply, obs["id"], started, robot)
             delta = buffer.pop()

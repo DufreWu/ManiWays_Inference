@@ -6,6 +6,16 @@ trajectory_duration_min_s: 0.5
 trajectory_duration_max_s: 10.0
 max_delta_rad: 0.01
 max_safe_delta_rad: 0.02
+max_velocity_rad_s: 0.9
+max_acceleration_rad_s2: 0.9
+hardware_trajectory_max_segments: 1
+hardware_trajectory_max_delta_rad: 0.001
+hardware_trajectory_max_velocity_rad_s: 0.02
+hardware_trajectory_max_acceleration_rad_s2: 0.02
+model_chunk_max_duration_s: 120.0
+closed_loop_enabled: false
+closed_loop_execution_window_steps: 20
+closed_loop_prefetch_steps: 5
 max_age_s: 0.5
 expected_state_tolerance_rad: 0.005
 

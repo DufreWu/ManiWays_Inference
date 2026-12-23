@@ -12,6 +12,7 @@ import time
 import uuid
 
 from common import ROOT, config, joints
+from .trajectory_planner import absolute_targets, plan_chunk, validate_trajectory
 
 
 MODES = ("mock", "read-only", "dry-run", "hardware")
@@ -49,10 +50,12 @@ def validate_limits(q, action, duration, cfg, *, hardware=False):
 class ControllerBridge:
     """Line protocol bridge to the existing C++ controller."""
 
-    def __init__(self, executable, robot_ip, cfg):
-        command = [str(executable), "hardware", robot_ip,
+    def __init__(self, executable, robot_ip, cfg, *, mode="hardware"):
+        command = [str(executable), mode, robot_ip,
                    str(cfg["trajectory_duration_s"]), str(cfg["max_delta_rad"])]
-        command.extend(map(str, cfg["hardware_min"] + cfg["hardware_max"]))
+        low_key = "hardware_min" if mode == "hardware" else "sim_min"
+        high_key = "hardware_max" if mode == "hardware" else "sim_max"
+        command.extend(map(str, cfg[low_key] + cfg[high_key]))
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True,
@@ -84,6 +87,21 @@ class ControllerBridge:
         if line != "done":
             raise RuntimeError(f"controller rejected action: {line}")
 
+    def trajectory(self, plan):
+        targets = plan["chunk_targets"]
+        durations = plan["chunk_durations"]
+        velocities = plan["chunk_velocities"]
+        accelerations = plan["chunk_accelerations"]
+        values = [str(len(targets))]
+        for index, target in enumerate(targets):
+            segment = [durations[index], *target,
+                       *velocities[index], *velocities[index + 1],
+                       *accelerations[index], *accelerations[index + 1]]
+            values.extend(map(str, segment))
+        line = self._request("trajectory " + " ".join(values))
+        if line != "done":
+            raise RuntimeError(f"controller rejected trajectory: {line}")
+
     def close(self):
         if self.process.poll() is None:
             self.process.terminate()
@@ -95,6 +113,8 @@ class ControllerBridge:
 
 class RobotBackend:
     def __init__(self, mode, cfg, *, executable=None, robot_ip=None, enable_motion=False):
+        enable_trajectory = bool(cfg.get("_enable_trajectory", False))
+        enable_model_chunk = bool(cfg.get("_enable_model_chunk", False))
         if mode not in MODES:
             raise ValueError(f"unsupported mode {mode!r}")
         if mode == "hardware" and not enable_motion:
@@ -104,12 +124,17 @@ class RobotBackend:
         self.mode = mode
         self.cfg = cfg
         self.enable_motion = enable_motion
+        self.enable_trajectory = enable_trajectory
+        self.enable_model_chunk = enable_model_chunk
         self.q = list(cfg.get("initial_q", [0.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0]))
         joints(self.q)
         self.lock = threading.Lock()
         self.controller = None
         if mode in ("read-only", "hardware"):
             self.controller = ControllerBridge(Path(executable), robot_ip, cfg)
+            self.q = self.controller.state()
+        elif mode == "mock" and executable:
+            self.controller = ControllerBridge(Path(executable), robot_ip, cfg, mode="sim")
             self.q = self.controller.state()
         self.started_at = time.time()
         self.actions_executed = 0
@@ -216,6 +241,9 @@ class RobotBackend:
             if command is None:
                 raise SafetyError("unknown or expired robot command_id")
             if time.monotonic() - command["issued_mono"] > float(self.cfg["max_age_s"]):
+                # Command age is checked after validation completes. Full chunks
+                # can spend longer planning, so issue time is recorded at the end
+                # of validate_chunk; hardware state is re-read below.
                 self._validated_commands.pop(command_id, None)
                 raise SafetyError("validated robot command is stale")
             if command["state_id"] != str(state_id):
@@ -257,6 +285,171 @@ class RobotBackend:
             return {"executed": True, "valid": True, "q": list(self.q),
                     "target_q": target, "mode": self.mode}
 
+    def validate_chunk(self, actions, interval_s, expected_q=None, state_id=None):
+        with self.lock:
+            if state_id is None or expected_q is None:
+                raise SafetyError("trajectory validation requires expected_q and state_id")
+            if not isinstance(actions, list) or not 1 <= len(actions) <= 64:
+                raise SafetyError("trajectory chunk must contain 1 to 64 actions")
+            snapshot = self._snapshot(state_id, expected_q)
+            if not math.isclose(float(interval_s), float(self.cfg["model_action_interval_s"]),
+                                rel_tol=0.01, abs_tol=1e-6):
+                raise SafetyError("trajectory interval disagrees with model configuration")
+            checked = [joints(action) for action in actions]
+            targets = absolute_targets(snapshot["q"], checked)
+            hardware = self.mode in ("read-only", "hardware")
+            low = self.cfg["hardware_min" if hardware else "sim_min"]
+            high = self.cfg["hardware_max" if hardware else "sim_max"]
+            planned = plan_chunk(
+                snapshot["q"], targets,
+                interval_s=float(interval_s),
+                velocity_limit_rad_s=float(self.cfg["max_velocity_rad_s"]),
+                acceleration_limit_rad_s2=float(self.cfg["max_acceleration_rad_s2"]),
+                low=low, high=high,
+            )
+            validate_trajectory(
+                planned,
+                velocity_limit_rad_s=float(self.cfg["max_velocity_rad_s"]),
+                acceleration_limit_rad_s2=float(self.cfg["max_acceleration_rad_s2"]),
+            )
+            command_id = uuid.uuid4().hex
+            self._validated_commands[command_id] = {
+                "chunk_actions": checked,
+                "chunk_interval": float(interval_s),
+                "chunk_targets": planned.targets.tolist(),
+                "chunk_durations": planned.segment_duration_s.tolist(),
+                "chunk_velocities": planned.knot_velocity.tolist(),
+                "chunk_accelerations": planned.knot_acceleration.tolist(),
+                "chunk_duration": planned.duration_s,
+                "state_id": snapshot["state_id"],
+                "state_q": list(snapshot["q"]),
+                "issued_mono": time.monotonic(),
+            }
+            while len(self._validated_commands) > 256:
+                self._validated_commands.popitem(last=False)
+            return {
+                "valid": True,
+                "target_q": planned.targets[-1].tolist(),
+                "targets_q": planned.targets.tolist(),
+                "segment_duration_s": planned.segment_duration_s.tolist(),
+                "duration_s": planned.duration_s,
+                "state_id": snapshot["state_id"],
+                "state_q": list(snapshot["q"]),
+                "state_timestamp": snapshot["timestamp"],
+                "command_id": command_id,
+            }
+
+    def execute_chunk(self, actions, interval_s, expected_q=None, state_id=None, command_id=None):
+        with self.lock:
+            if not command_id or not state_id or expected_q is None:
+                raise SafetyError("trajectory action requires command_id, state_id and expected_q")
+            if command_id in self._consumed_commands:
+                raise SafetyError("duplicate robot command rejected")
+            command = self._validated_commands.get(command_id)
+            if command is None:
+                raise SafetyError("unknown or expired robot command_id")
+            if time.monotonic() - command["issued_mono"] > float(self.cfg["max_age_s"]):
+                self._validated_commands.pop(command_id, None)
+                raise SafetyError("validated robot command is stale")
+            checked = [joints(action) for action in actions]
+            if (command.get("chunk_actions") != checked
+                    or command.get("chunk_interval") != float(interval_s)
+                    or command["state_id"] != str(state_id)):
+                raise SafetyError("trajectory differs from validated command")
+            snapshot = self._state_snapshots.get(str(state_id))
+            if snapshot is None:
+                raise SafetyError("unknown or expired robot state snapshot")
+            expected = joints(expected_q)
+            if snapshot["mode"] != self.mode or snapshot["motion_enabled"] != (
+                self.mode == "hardware" and self.enable_motion
+            ):
+                raise SafetyError("robot mode or motion permission changed")
+            if any(abs(a - b) > float(self.cfg["expected_state_tolerance_rad"])
+                   for a, b in zip(snapshot["q"], expected)):
+                raise SafetyError("expected_q disagrees with selected state snapshot")
+            if self.mode in ("read-only", "dry-run"):
+                result = {
+                    "executed": False, "valid": True, "q": list(snapshot["q"]),
+                    "target_q": command["chunk_targets"][-1],
+                    "duration_s": command["chunk_duration"], "mode": self.mode,
+                }
+            elif self.mode == "mock":
+                if self.controller:
+                    self.controller.trajectory(command)
+                    self.q = self.controller.state()
+                    if any(abs(a - b) > float(self.cfg["expected_state_tolerance_rad"])
+                           for a, b in zip(self.q, command["chunk_targets"][-1])):
+                        raise SafetyError("simulator trajectory end state differs from validated target")
+                else:
+                    self.q = list(command["chunk_targets"][-1])
+                result = {
+                    "executed": True, "valid": True, "q": list(self.q),
+                    "target_q": list(self.q), "duration_s": command["chunk_duration"],
+                    "mode": self.mode,
+                }
+            else:
+                action_count = len(command["chunk_actions"])
+                is_model_chunk = action_count > 1
+                if is_model_chunk and not self.enable_model_chunk:
+                    raise SafetyError("hardware model chunk execution is not enabled")
+                if not is_model_chunk and not self.enable_trajectory:
+                    raise SafetyError("hardware chunk execution is not enabled")
+                if is_model_chunk and action_count > 64:
+                    raise SafetyError("hardware model chunk exceeds 64 segments")
+                if not is_model_chunk and action_count > int(self.cfg["hardware_trajectory_max_segments"]):
+                    raise SafetyError("hardware trajectory exceeds configured segment count")
+                max_delta = max(abs(value) for action in command["chunk_actions"] for value in action)
+                if not is_model_chunk and max_delta > float(self.cfg["hardware_trajectory_max_delta_rad"]):
+                    raise SafetyError("hardware trajectory exceeds delta limit")
+                v = float(self.cfg["hardware_trajectory_max_velocity_rad_s"])
+                a = float(self.cfg["hardware_trajectory_max_acceleration_rad_s2"])
+                if is_model_chunk:
+                    v = float(self.cfg["max_velocity_rad_s"])
+                    a = float(self.cfg["max_acceleration_rad_s2"])
+                planned = plan_chunk(
+                    snapshot["q"], command["chunk_targets"],
+                    interval_s=float(command["chunk_interval"]),
+                    velocity_limit_rad_s=v,
+                    acceleration_limit_rad_s2=a,
+                    low=self.cfg["hardware_min"], high=self.cfg["hardware_max"],
+                )
+                if planned.duration_s > float(self.cfg["trajectory_duration_max_s"]):
+                    maximum_duration = float(self.cfg.get("model_chunk_max_duration_s", self.cfg["trajectory_duration_max_s"])
+                                             ) if is_model_chunk else float(self.cfg["trajectory_duration_max_s"])
+                    if planned.duration_s > maximum_duration:
+                        raise SafetyError("hardware trajectory exceeds maximum duration")
+                if self.controller is None:
+                    raise SafetyError("hardware trajectory controller unavailable")
+                self.q = self.controller.state()
+                if any(abs(x-y) > float(self.cfg["expected_state_tolerance_rad"])
+                       for x, y in zip(self.q, snapshot["q"])):
+                    raise SafetyError("robot state changed before trajectory execution")
+                safe_command = dict(command)
+                safe_command.update(
+                    chunk_targets=planned.targets.tolist(),
+                    chunk_durations=planned.segment_duration_s.tolist(),
+                    chunk_velocities=planned.knot_velocity.tolist(),
+                    chunk_accelerations=planned.knot_acceleration.tolist(),
+                )
+                self.controller.trajectory(safe_command)
+                self.q = self.controller.state()
+                if any(abs(x-y) > float(self.cfg["expected_state_tolerance_rad"])
+                       for x, y in zip(self.q, planned.targets[-1])):
+                    raise SafetyError("hardware trajectory end state differs from validated target")
+                result = {
+                    "executed": True, "valid": True, "q": list(self.q),
+                    "target_q": planned.targets[-1].tolist(),
+                    "duration_s": planned.duration_s, "mode": self.mode,
+                }
+            self._validated_commands.pop(command_id, None)
+            self._consumed_commands[command_id] = time.monotonic()
+            while len(self._consumed_commands) > 512:
+                self._consumed_commands.popitem(last=False)
+            if result["executed"]:
+                self.actions_executed += 1
+                self.last_action_at = time.monotonic()
+            return result
+
 
 class Handler(BaseHTTPRequestHandler):
     def _json(self, status, payload):
@@ -269,8 +462,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         size = int(self.headers.get("Content-Length", 0))
-        if not 0 < size <= 4096:
-            raise ValueError("request body must contain at most 4096 bytes")
+        maximum = 512 * 1024 if self.path.startswith("/trajectory") else 4096
+        if not 0 < size <= maximum:
+            raise ValueError(f"request body must contain at most {maximum} bytes")
         return json.loads(self.rfile.read(size))
 
     def _action(self, body):
@@ -300,6 +494,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, self.server.backend.execute(
                     action, duration, body.get("expected_q"),
                     body.get("state_id"), body.get("command_id")))
+            if self.path == "/trajectory/validate":
+                return self._json(200, self.server.backend.validate_chunk(
+                    body["actions"], float(body["action_interval_s"]),
+                    body.get("expected_q"), body.get("state_id")))
+            if self.path == "/trajectory/action":
+                return self._json(200, self.server.backend.execute_chunk(
+                    body["actions"], float(body["action_interval_s"]),
+                    body.get("expected_q"), body.get("state_id"),
+                    body.get("command_id")))
             self._json(404, {"error": "unknown endpoint"})
         except SafetyError as exc:
             self._json(422, {"error": str(exc)})
@@ -326,6 +529,12 @@ def main():
     parser.add_argument("--port", type=int)
     parser.add_argument("--controller", type=Path,
                         default=ROOT / "build" / "franka_controller")
+    parser.add_argument("--simulator", action="store_true",
+                        help="use the C++ simulator for mock trajectory execution")
+    parser.add_argument("--enable-trajectory", action="store_true",
+                        help="enable one-segment hardware trajectory motion")
+    parser.add_argument("--enable-model-chunk", action="store_true",
+                        help="enable one explicitly confirmed model-generated chunk")
     parser.add_argument("--enable-motion", action="store_true")
     args = parser.parse_args()
     net, cfg = config("network"), config("robot")
@@ -335,9 +544,16 @@ def main():
         cfg["hardware_min"] is None or cfg["hardware_max"] is None
     ):
         parser.error("hardware_min and hardware_max must be configured for hardware access")
+    if args.enable_trajectory and (args.mode != "hardware" or not args.enable_motion):
+        parser.error("--enable-trajectory requires hardware --enable-motion")
+    if args.enable_model_chunk and (args.mode != "hardware" or not args.enable_motion):
+        parser.error("--enable-model-chunk requires hardware --enable-motion")
+    cfg = dict(cfg)
+    cfg["_enable_trajectory"] = bool(args.enable_trajectory)
+    cfg["_enable_model_chunk"] = bool(args.enable_model_chunk)
     backend = RobotBackend(
         args.mode, cfg,
-        executable=args.controller if args.mode in ("read-only", "hardware") else None,
+        executable=args.controller if args.mode in ("read-only", "hardware") or args.simulator else None,
         robot_ip=net["robot_ip"], enable_motion=args.enable_motion,
     )
     try:

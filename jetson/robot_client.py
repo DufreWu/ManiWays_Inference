@@ -33,6 +33,16 @@ class RobotClient:
         except (http.client.RemoteDisconnected, ConnectionError, OSError) as exc:
             raise RobotClientError(f"robot server {path} connection lost: {exc}") from exc
 
+    def _chunk_request(self, method, path, payload):
+        original_timeout = self.timeout_s
+        try:
+            from common import config
+            model_chunk_timeout = float(config("robot").get("model_chunk_max_duration_s", 120.0)) + 15.0
+            self.timeout_s = max(original_timeout, model_chunk_timeout)
+            return self._request(method, path, payload)
+        finally:
+            self.timeout_s = original_timeout
+
     def state(self):
         result = self._request("GET", "/state")
         return result
@@ -58,3 +68,22 @@ class RobotClient:
         payload["state_id"] = state_id
         payload["command_id"] = command_id
         return self._request("POST", "/action", payload)
+
+    def validate_chunk(self, actions, action_interval_s, expected_q, state_id):
+        payload = {
+            "actions": [list(action) for action in actions],
+            "action_interval_s": float(action_interval_s),
+            "expected_q": list(expected_q),
+            "state_id": state_id,
+        }
+        return self._chunk_request("POST", "/trajectory/validate", payload)
+
+    def execute_chunk(self, actions, action_interval_s, expected_q, state_id, command_id):
+        payload = {
+            "actions": [list(action) for action in actions],
+            "action_interval_s": float(action_interval_s),
+            "expected_q": list(expected_q),
+            "state_id": state_id,
+            "command_id": command_id,
+        }
+        return self._chunk_request("POST", "/trajectory/action", payload)
