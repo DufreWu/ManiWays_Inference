@@ -213,13 +213,18 @@ def verify_vision_provenance(checkpoint, saved, vision_path, training_artifacts=
     return dict(version=1, verified=True, **provenance, actual_files_sha256=actual)
 
 
-def _style_geometry_matches(index, manifest_path, calibration):
-    """Training binds the validated physical index and the current RGB manifest separately."""
+def _style_geometry_matches(index, manifest_path, calibration, *, policy_only=False):
+    """Validate body geometry while allowing a policy-only dataset replacement."""
     if file_sha256(index) != calibration["cache_index_sha256"]:
         return False
+    index_manifest = json.loads(index.read_text()).get("manifest_sha256")
     expected = calibration.get("manifest_sha256")
-    if expected is None:  # Older checkpoints only recorded the cache builder's manifest.
-        expected = json.loads(index.read_text())["manifest_sha256"]
+    if expected is None:
+        expected = index_manifest
+    if expected != index_manifest:
+        return False
+    if policy_only:
+        return manifest_path.is_file()
     return file_sha256(manifest_path) == expected
 
 
@@ -245,7 +250,13 @@ class PickCubePosterior:
         if not style.get("enabled") or weights not in ("ema", "raw"):
             raise ValueError("A Style checkpoint and explicit EMA/raw weights are required")
         index = contract / "body_style_cache_index.json"
-        if not _style_geometry_matches(index, contract / "manifest.json", style["calibration"]):
+        if not _style_geometry_matches(
+            index,
+            contract / "manifest.json",
+            style["calibration"],
+            policy_only=(style.get("training_mode") == "policy_only"
+                         and self.manifest.get("dataset_name") == "maniways_air_goal_real"),
+        ):
             raise ValueError("Posterior geometry differs from the frozen training contract")
         for key in ("min", "max"):
             if style["posterior"].get(f"joint_{key}") != self.manifest["normalization"][f"state_{key}"][:7]:
@@ -348,7 +359,13 @@ class PickCubePolicy:
             raise ValueError("Prior guidance requires a Style checkpoint")
         if self.style_enabled:
             index = contract / "body_style_cache_index.json"
-            if not _style_geometry_matches(index, contract / "manifest.json", style["calibration"]):
+            if not _style_geometry_matches(
+                index,
+                contract / "manifest.json",
+                style["calibration"],
+                policy_only=(style.get("training_mode") == "policy_only"
+                             and self.manifest.get("dataset_name") == "maniways_air_goal_real"),
+            ):
                 raise ValueError("Style checkpoint geometry identity differs from its training contract")
             for key in ("min", "max"):
                 if style["posterior"].get(f"joint_{key}") != self.manifest["normalization"][f"state_{key}"][:7]:
