@@ -426,7 +426,7 @@ class ManiWaysRDTModel:
 
 
 class PickCubeModel:
-    """Adapter for the checkpoint-bound policy supplied in inference_code."""
+    """Adapter for the checkpoint-bound ManiWays PickCube runtime."""
 
     mode = "pickcube"
     action_semantics = "joint_delta_rad"

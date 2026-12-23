@@ -44,12 +44,12 @@ output:
 # Colleague checkpoint runtime. Keep its code inside the repository so RTX does
 # not depend on another user's home directory.
 pickcube:
-  source_path: server/inference_code
+  source_path: server/maniways_rdt/inference
   checkpoint_path: /home/tiers/models/rdt/A028-K4
   weights: ema
   device: cuda:1
   precision: fp32
-  training_artifacts: server/inference_code/artifact_sha256.txt
+  training_artifacts: server/maniways_rdt/inference/artifact_sha256.txt
   # Set only when a verified local SigLIP snapshot should be used instead of
   # the frozen Hugging Face snapshot recorded by the checkpoint.
   vision_path:
