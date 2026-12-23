@@ -18,7 +18,7 @@ import numpy as np
 from eval_sim.pickcube_random import ActionSampler, PriorSampler, prior_seed_for, validate_action_seed, validate_prior_seed
 
 from data.hdf5_pickcube_dataset import (
-    CAMERA_SLOTS, CONTROL_FREQUENCY, INSTRUCTION, STATE_INDICES,
+    AIR_GOAL_INSTRUCTION, CAMERA_SLOTS, CONTROL_FREQUENCY, INSTRUCTION, STATE_INDICES,
     PickCubeNormalization, _fixed_scene_splits, file_sha256,
 )
 
@@ -73,6 +73,35 @@ class InvalidPrediction(ValueError):
 
 def read_manifest(path):
     manifest = json.loads(Path(path).read_text())
+    if manifest.get("dataset_name") == "maniways_air_goal_real":
+        records = manifest.get("records")
+        normalization = manifest.get("normalization")
+        if (manifest.get("instruction") != AIR_GOAL_INSTRUCTION
+                or manifest.get("training_validation") is not False
+                or not isinstance(manifest.get("batch"), str)
+                or not isinstance(manifest.get("real_split"), str)
+                or not isinstance(records, dict) or not records
+                or not isinstance(normalization, dict)
+                or normalization.get("fit_split") != "train"):
+            raise ValueError("Unsupported ManiWays real-data evaluation contract")
+        for key, record in records.items():
+            if (not isinstance(key, str) or not key or not isinstance(record, dict)
+                    or not isinstance(record.get("path"), str) or not record["path"]
+                    or type(record.get("actions")) is not int or record["actions"] <= 0
+                    or not isinstance(record.get("sha256"), str)
+                    or len(record["sha256"]) != 64):
+                raise ValueError("Invalid ManiWays real-data trajectory record")
+        PickCubeNormalization(normalization)
+        compatible = dict(manifest)
+        compatible.update(
+            action_chunk_size=64,
+            img_history_size=2,
+            control_frequency_hz=20,
+            state_indices=STATE_INDICES,
+            camera_slots=CAMERA_SLOTS,
+            camera_config={"height": 384, "width": 384, "schema_version": 1},
+        )
+        return compatible
     if manifest.get("version") == 3 and manifest.get("dataset_name") == "pickcube_air_goal":
         from data.air_goal_dataset import validate_manifest
         validate_manifest(manifest)
