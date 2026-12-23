@@ -49,8 +49,7 @@ pickcube:
   weights: ema
   device: cuda:1
   precision: fp32
-  training_artifacts: server/maniways_rdt/inference/artifact_sha256.txt
-  # Set only when a verified local SigLIP snapshot should be used instead of
-  # the frozen Hugging Face snapshot recorded by the checkpoint.
+  training_artifacts: /home/tiers/models/rdt/A033_real_R5/attempts/job-4249492/artifact_sha256.txt
+  # A033 provenance record. Do not reuse the A028 artifact bundled in the source runtime.
   vision_path:
   initial_seed: 0
