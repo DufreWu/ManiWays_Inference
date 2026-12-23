@@ -1,0 +1,34 @@
+# Standard Robotics Diffusion Transformer comparison configuration.
+# This is an isolated benchmark manifest; the production server continues to
+# load config/model.yaml and the checkpoint-specific PickCube runtime.
+name: standard-rdt-1b
+kind: benchmark
+model_id: robotics-diffusion-transformer/rdt-1b
+checkpoint_path: /home/tiers/models/rdt/standard-rdt-1b
+
+implementation:
+  source_path: /home/tiers/RoboticsDiffusionTransformer
+  module: models.rdt_runner
+  class: RDTRunner
+  runtime_mode: standard
+
+inference:
+  device: cuda:1
+  dtype: bfloat16
+  local_files_only: true
+
+# The comparison must use the same finalized Jetson observation snapshot.
+observation_contract:
+  views: [external, wrist, external_top]
+  history_size: 2
+  image_size: 384
+  state_dimensions: 9
+  fixed_instruction: Pick up the cube, move it to the green airborne target, and hold it still.
+
+comparison:
+  save_normalized_output: true
+  save_physical_output: true
+  require_finite_output: true
+  output_horizon: 64
+  arm_action_dimensions: 7
+  gripper_output_index: 7
