@@ -217,14 +217,14 @@ def _style_geometry_matches(index, manifest_path, calibration, *, policy_only=Fa
     """Validate body geometry while allowing a policy-only dataset replacement."""
     if file_sha256(index) != calibration["cache_index_sha256"]:
         return False
+    if policy_only:
+        return manifest_path.is_file()
     index_manifest = json.loads(index.read_text()).get("manifest_sha256")
     expected = calibration.get("manifest_sha256")
     if expected is None:
         expected = index_manifest
     if expected != index_manifest:
         return False
-    if policy_only:
-        return manifest_path.is_file()
     return file_sha256(manifest_path) == expected
 
 
