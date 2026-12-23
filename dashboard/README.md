@@ -34,7 +34,7 @@ pip install -r requirements-server.txt
 
 The dashboard supports the colleague inference bundle as model mode `pickcube`. The bundle is code-only, so the RTX host must provide all of the following:
 
-- `config/model.yaml` → `pickcube.source_path`: the supplied `inference_code` directory.
+- `config/model.yaml` → `pickcube.source_path`: `server/inference_code`, containing the supplied `inference_code` bundle.
 - `pickcube.checkpoint_path`: a complete checkpoint containing weights, `training_state.json`, and `data_contract/`.
 - `pickcube.training_artifacts`: the original `artifact_sha256.txt`, included in the supplied bundle.
 - The exact SigLIP snapshot recorded by the training artifacts, either available in the configured Hugging Face cache or supplied as `pickcube.vision_path`.

@@ -8,8 +8,14 @@ import threading
 import numpy as np
 import yaml
 
-from common import config
+from common import config, ROOT
 
+
+def _resolve_config_path(value):
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = ROOT / path
+    return path.resolve()
 
 _REQUIRED_CHECKPOINT_FILES = (
     "README.md",
@@ -435,11 +441,15 @@ class PickCubeModel:
 
     def __init__(self, model_config):
         self.device = model_config.get("device", "cuda:0")
-        self.source_path = Path(model_config["source_path"]).expanduser().resolve()
-        self.checkpoint_path = Path(model_config["checkpoint_path"]).expanduser().resolve()
+        self.source_path = _resolve_config_path(model_config["source_path"])
+        self.checkpoint_path = _resolve_config_path(model_config["checkpoint_path"])
         self.weights = model_config.get("weights", "ema")
         self.vision_path = model_config.get("vision_path")
+        if self.vision_path:
+            self.vision_path = _resolve_config_path(self.vision_path)
         self.training_artifacts = model_config.get("training_artifacts")
+        if self.training_artifacts:
+            self.training_artifacts = _resolve_config_path(self.training_artifacts)
         self.precision = model_config.get("precision", "fp32")
         self.next_seed = int(model_config.get("initial_seed", 0))
         self.lock = threading.Lock()
@@ -483,11 +493,9 @@ class PickCubeModel:
             "precision": self.precision,
         }
         if self.vision_path:
-            options["vision_path"] = Path(self.vision_path).expanduser().resolve()
+            options["vision_path"] = self.vision_path
         if self.training_artifacts:
-            options["training_artifacts"] = Path(
-                self.training_artifacts
-            ).expanduser().resolve()
+            options["training_artifacts"] = self.training_artifacts
         try:
             return policy_type.from_pretrained(self.checkpoint_path, **options)
         except Exception as exc:
