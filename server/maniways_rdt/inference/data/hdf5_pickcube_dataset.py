@@ -9,10 +9,18 @@ import os
 from pathlib import Path
 import shutil
 
-import h5py
 import numpy as np
 
 from configs.state_vec import STATE_VEC_IDX_MAPPING
+
+
+def _h5py():
+    """Import the optional training-data dependency only when HDF5 is used."""
+    try:
+        import h5py
+    except ImportError as exc:
+        raise RuntimeError("HDF5 dataset access requires the h5py package") from exc
+    return h5py
 
 
 DATASET_NAME = "pickcube_to_tray"
@@ -69,7 +77,7 @@ def _require(condition, message):
 
 
 def _dense(file, name):
-    _require(name in file and isinstance(file[name], h5py.Dataset),
+    _require(name in file and isinstance(file[name], _h5py().Dataset),
              f"{file.filename}: {name} must be a dense dataset")
     values = file[name][:]
     _require(values.dtype.kind in "biuf" and np.isfinite(values).all(),
@@ -160,7 +168,7 @@ def _validate_images(file, entry, camera_config):
     for camera in CAMERA_SLOTS.values():
         dataset = file[f"observations/images/{camera}"]
         resolution = 384 if entry.get("dataset_name") == AIR_GOAL_DATASET_NAME else 256
-        _require(isinstance(dataset, h5py.Dataset)
+        _require(isinstance(dataset, _h5py().Dataset)
                  and dataset.shape == (num_steps + 1, resolution, resolution, 3)
                  and dataset.dtype == np.uint8
                  and dataset.attrs.get("color_space") == "RGB"
@@ -374,7 +382,7 @@ def prepare_manifest(batch_root, output, split_seed=20261015, split_plan_path=No
         entry.update(scene_id=scene_id, split=scene_split[scene_id],
                      raw_path=relative_path.as_posix(), rgb_path=relative_path.name,
                      num_steps=row["executed_steps"])
-        with h5py.File(source_path, "r") as file:
+        with _h5py().File(source_path, "r") as file:
             qpos, actions, payload_hash = _read_trajectory(file, entry)
         entry.update(source_sha256=file_sha256(source_path), payload_sha256=payload_hash)
         entries.append(entry)
@@ -572,7 +580,7 @@ class HDF5PickCubeDataset:
         if step_id is None:
             step_id = int(self._get_sampling_rng().integers(num_steps))
         _require(0 <= step_id < num_steps, "Terminal state has no next action")
-        with h5py.File(self.rgb_root / entry["rgb_path"], "r") as file:
+        with _h5py().File(self.rgb_root / entry["rgb_path"], "r") as file:
             qpos, raw_actions, _ = _read_trajectory(file, entry)
             states = self.normalizer.encode_state(qpos)
             actions = fill_state(self.normalizer.normalize(raw_actions, "action"))
@@ -634,7 +642,7 @@ class HDF5PickCubeDataset:
             else:
                 _require(path.resolve().parent == (self.source_root / "raw").resolve(), "Unsafe raw trajectory path")
             _require(file_sha256(path) == entry["source_sha256"], f"{path}: raw source hash mismatch")
-        with h5py.File(path, "r") as file:
+        with _h5py().File(path, "r") as file:
             qpos, raw_actions, _ = _read_trajectory(file, entry)
             times = _dense(file, "time/state")
             states = self.normalizer.encode_state(qpos)
@@ -699,7 +707,7 @@ def main():
             for index, entry in enumerate(dataset.entries):
                 dataset.get_item(index=index, step_id=0)
                 dataset.get_item(index=index, step_id=entry["num_steps"] - 1)
-                with h5py.File(dataset.rgb_root / entry["rgb_path"], "r") as file:
+                with _h5py().File(dataset.rgb_root / entry["rgb_path"], "r") as file:
                     for camera in CAMERA_SLOTS.values():
                         file[f"observations/images/{camera}"][-1]
             counts[split] = len(dataset)

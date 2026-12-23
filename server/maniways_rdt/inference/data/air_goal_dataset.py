@@ -11,14 +11,13 @@ import json
 from pathlib import Path
 import time
 
-import h5py
 import numpy as np
 
 from data.hdf5_pickcube_dataset import (
     ACTION_CHUNK_SIZE, AIR_GOAL_DATASET_NAME, AIR_GOAL_INSTRUCTION, CAMERA_SLOTS,
     CONTROL_FREQUENCY, IMG_HISTORY_SIZE, SAMPLING_POLICY, STATE_INDICES,
     HDF5PickCubeDataset, PickCubeNormalization, _read_trajectory, _require,
-    file_sha256, fill_state, resolve_path,
+    file_sha256, fill_state, resolve_path, _h5py,
 )
 
 # Historical collection identity, also imported by the original evaluation task.
@@ -96,7 +95,7 @@ def _statistics(entries, root):
             continue
         path = safe_path(root, entry["raw_path"])
         _require(file_sha256(path) == entry["source_sha256"], f"Raw source hash mismatch: {path}")
-        with h5py.File(path, "r") as file:
+        with _h5py().File(path, "r") as file:
             q, a, _ = _read_trajectory(file, entry)
         states.append(q[:, :8])
         actions.append(a)
@@ -190,7 +189,7 @@ def prepare(train_manifest, test_manifest, source_root, camera_config, output, a
             path = safe_path(source_root, entry["raw_path"])
             safe_path(source_root, entry["rgb_path"])
             _require(file_sha256(path) == entry["source_sha256"], f"Raw source hash mismatch: {path}")
-            with h5py.File(path, "r") as file:
+            with _h5py().File(path, "r") as file:
                 _, _, entry["payload_sha256"] = _read_trajectory(file, entry)
                 _require(np.allclose(file["observations/goal"][0], entry["collection_scene"]["goal_xyz"], rtol=0, atol=1e-6)
                          and np.allclose(file["observations/object_pose"][0, :2], entry["collection_scene"]["cube_xy"], rtol=0, atol=1e-6),
@@ -315,7 +314,7 @@ def main():
         for i, entry in enumerate(dataset.entries):
             dataset.get_item(index=i, step_id=0)
             dataset.get_item(index=i, step_id=entry["num_steps"] - 1)
-            with h5py.File(dataset.rgb_root / entry["rgb_path"], "r") as file:
+            with _h5py().File(dataset.rgb_root / entry["rgb_path"], "r") as file:
                 for camera in CAMERA_SLOTS.values():
                     file[f"observations/images/{camera}"][-1]
             rows.append(entry["execution_id"])
