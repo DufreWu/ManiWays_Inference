@@ -227,6 +227,14 @@ cd ManiWays_Inference
 conda activate maniways
 python3 -m jetson.vla_client --steps 3 --instruction "Hold position"
 ```
+camera detect
+```python
+python3 - <<'PY'
+import pyzed.sl as sl
+for cam in sl.Camera.get_device_list():
+    print(cam.serial_number, cam.camera_state, cam.camera_model)
+PY
+```
 
 启用三路真实 ZED：
 

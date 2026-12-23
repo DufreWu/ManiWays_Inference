@@ -1,14 +1,14 @@
 serial_numbers:
-  front: 37398307
-  left: 34227578
+  front: 34227578
+  left: 37398307
   wrist: 13448032
 models:
   front: ZED
   left: ZED
   wrist: ZED Mini
 labels:
-  front: 前方环境
-  left: 左侧环境
+  front: 左侧环境
+  left: 右侧环境
   wrist: 手腕视角
 resolution: HD720
 fps: 30
