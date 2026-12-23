@@ -8,6 +8,8 @@ weights: ema
 # before launching if the process must see a different enumeration.
 device: cuda:1
 dtype: bfloat16
+inference:
+  http_timeout_s: 120.0
 
 # Required in rdt mode. The module must expose the configured factory.
 implementation:

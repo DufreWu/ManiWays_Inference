@@ -3,6 +3,7 @@ from collections import deque
 from contextlib import closing
 import json
 import math
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, ProxyHandler
 
 from common import config, ROOT
@@ -10,6 +11,7 @@ import yaml
 
 from .action_buffer import ActionBuffer
 from .camera_capture import Cameras
+from .closed_loop import ClosedLoopSimulatorRunner, HardwareClosedLoopRunner
 from .observation_manager import observe
 from .robot_client import RobotClient
 
@@ -17,8 +19,18 @@ from .robot_client import RobotClient
 def infer(http, url, observation, timeout_s):
     request = Request(url, json.dumps(observation).encode(),
                       {"Content-Type": "application/json"})
-    with http.open(request, timeout=timeout_s) as response:
-        return json.loads(response.read(65536))
+    try:
+        with http.open(request, timeout=timeout_s) as response:
+            return json.loads(response.read(65536))
+    except HTTPError as exc:
+        detail = exc.read(65536).decode(errors="replace")
+        try:
+            detail = json.loads(detail).get("error", detail)
+        except json.JSONDecodeError:
+            pass
+        raise RuntimeError(f"inference server failed ({exc.code}): {detail}") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"inference request failed after {timeout_s:.1f}s: {exc}") from exc
 
 
 def _inference_timeout(http, inference_url, default):
@@ -27,11 +39,11 @@ def _inference_timeout(http, inference_url, default):
         with http.open(Request(status_url), timeout=0.5) as response:
             payload = json.loads(response.read(65536))
         if payload.get("model_mode") != "standard-rdt-1b":
-            return default
+            return float(config("model").get("inference", {}).get("http_timeout_s", default))
         cfg = yaml.safe_load((ROOT / "config" / "model_standard_rdt.yaml").read_text())
         return float(cfg.get("inference", {}).get("http_timeout_s", 120.0))
     except Exception:
-        return default
+        return float(config("model").get("inference", {}).get("http_timeout_s", default))
 
 
 def main():
@@ -49,6 +61,8 @@ def main():
                         help="preview/execute one complete model-generated trajectory chunk")
     parser.add_argument("--closed-loop", action="store_true",
                         help="use rolling receding-horizon model execution windows")
+    parser.add_argument("--hardware-closed-loop", action="store_true",
+                        help="explicitly enable one confirmed physical closed-loop task")
     parser.add_argument("--execution-window-steps", type=int,
                         default=None,
                         help="number of model steps committed per closed-loop window")
@@ -68,13 +82,15 @@ def main():
     if args.vla_chunk and args.vla_single_step:
         parser.error("--vla-chunk and --vla-single-step cannot be combined")
     if args.vla_chunk and args.steps != 1:
-        parser.error("--vla-chunk requires --steps 1")
-    if args.vla_chunk and not args.hardware:
-        parser.error("--vla-chunk requires --hardware")
+        if not args.closed_loop:
+            parser.error("--vla-chunk requires --steps 1")
     if args.closed_loop and not args.vla_chunk:
         parser.error("--closed-loop requires --vla-chunk")
-    if args.closed_loop and args.motion:
-        parser.error("hardware --closed-loop execution is not enabled yet; use dry-run without --motion")
+    if args.hardware_closed_loop and not (args.closed_loop and args.vla_chunk
+                                           and args.hardware and args.motion and args.cameras):
+        parser.error("--hardware-closed-loop requires --closed-loop --vla-chunk --hardware --motion --cameras")
+    if args.closed_loop and args.motion and not args.hardware_closed_loop:
+        parser.error("hardware closed-loop requires explicit --hardware-closed-loop")
     window_steps = args.execution_window_steps
     if window_steps is not None and not 1 <= window_steps <= 64:
         parser.error("--execution-window-steps must be between 1 and 64")
@@ -91,6 +107,14 @@ def main():
                                min(float(net["timeout_s"]),
                                    float(net["robot_timeout_s"])))
     status = robot_client.status()
+    if args.vla_chunk and not args.closed_loop and status["mode"] not in ("hardware", "read-only"):
+        parser.error(f"--vla-chunk requires robot server hardware or read-only mode, got {status['mode']!r}")
+    if args.vla_chunk and status["mode"] == "read-only" and args.motion:
+        parser.error("read-only VLA preview cannot be combined with --motion")
+    if args.closed_loop and args.hardware_closed_loop and status["mode"] != "hardware":
+        parser.error(f"hardware closed-loop requires hardware server mode, got {status['mode']!r}")
+    if args.closed_loop and not args.hardware_closed_loop and status["mode"] != "mock":
+        parser.error(f"closed-loop simulator requires robot server mock mode, got {status['mode']!r}")
     if args.hardware and status["mode"] != "hardware":
         parser.error(f"hardware requested but robot server mode is {status['mode']!r}")
     if status["mode"] == "hardware" and not args.motion:
@@ -172,11 +196,89 @@ def main():
                 if reply.get("id") != obs["id"] or not isinstance(actions, list) or not actions:
                     raise ValueError("invalid VLA chunk response")
                 interval = reply.get("action_interval_s", robot["model_action_interval_s"])
+                if args.closed_loop:
+                    first_reply = reply
+                    planned_endpoint = list(fresh_state["q"])
+
+                    def infer_next_window():
+                        nonlocal first_reply
+                        if first_reply is not None:
+                            result = first_reply
+                            first_reply = None
+                            return result
+                        print("VLA client: capturing prefetch observation", flush=True)
+                        _, next_obs = observe(
+                            cameras, robot_client, args.instruction,
+                            gripper_position_m=robot.get("gripper_position_m"),
+                        )
+                        next_obs["q"] = list(planned_endpoint)
+                        image_history.append(next_obs["images"])
+                        next_obs["image_history"] = (
+                            [next_obs["images"], next_obs["images"]]
+                            if len(image_history) == 1 else list(image_history)
+                        )
+                        return infer(http, inference_url, next_obs, inference_timeout)
+
+                    def append_window(window):
+                        nonlocal planned_endpoint
+                        queued = robot_client.queue_chunk(
+                            window.actions, window.interval_s, planned_endpoint
+                        )
+                        planned_endpoint = list(queued["target_q"])
+                        print("VLA closed-loop queued", window.request_id,
+                              "steps", len(window.actions), "depth", queued["depth"],
+                              "target_q", planned_endpoint, flush=True)
+
+                    def consume_window(window):
+                        for _segment in window.actions:
+                            robot_client.next_queued_segment()
+                        print("VLA closed-loop consumed", window.request_id,
+                              "steps", len(window.actions), flush=True)
+
+                    effective_steps = window_steps or int(
+                        robot.get("closed_loop_execution_window_steps", 20)
+                    )
+                    if args.hardware_closed_loop:
+                        print("WARNING: This requests PHYSICAL CLOSED-LOOP MOTION.")
+                        try:
+                            confirmation = input("Type EXECUTE exactly to continue: ").strip()
+                        except (EOFError, KeyboardInterrupt):
+                            confirmation = ""
+                        if confirmation != "EXECUTE":
+                            print("Cancelled: no hardware closed-loop window was sent.", flush=True)
+                            return
+                        current = robot_client.state()
+                        mode = robot_client.status()
+                        if mode.get("mode") != "hardware" or not mode.get("motion_enabled"):
+                            raise ValueError("hardware motion permission changed after confirmation")
+                        if any(abs(float(a) - float(b)) > tolerance
+                               for a, b in zip(fresh_state["q"], current["q"])):
+                            raise ValueError("robot state changed after closed-loop confirmation")
+                        with HardwareClosedLoopRunner(
+                            infer_next_window, append_window, robot_client.closed_loop_status,
+                            current["q"], effective_steps, args.steps,
+                        ) as runner:
+                            completed = runner.run()
+                    else:
+                        with ClosedLoopSimulatorRunner(
+                            infer_next_window, append_window, consume_window,
+                            fresh_state["q"], effective_steps, args.steps,
+                        ) as runner:
+                            completed = runner.run()
+                    final_state = robot_client.state()
+                    if any(abs(float(a) - float(b)) > tolerance
+                           for a, b in zip(final_state["q"], planned_endpoint)):
+                        raise ValueError("simulator endpoint differs from closed-loop plan")
+                    print(status["mode"], obs["id"], "closed_loop_windows", completed,
+                          "window_steps", effective_steps,
+                          "final_q", final_state["q"], "executed", True, flush=True)
+                    return
+                committed_actions = actions
+                if window_steps is not None:
+                    committed_actions = actions[:window_steps]
                 plan = robot_client.validate_chunk(
-                    actions, interval, fresh_state["q"], fresh_state["state_id"])
-                effective_steps = window_steps or int(
-                    robot.get("closed_loop_execution_window_steps", 20)
-                ) if args.closed_loop else len(actions)
+                    committed_actions, interval, fresh_state["q"], fresh_state["state_id"])
+                effective_steps = len(committed_actions)
                 committed_actions = actions[:effective_steps]
                 print("VLA chunk", obs["id"], "steps", len(actions),
                       "window_steps", len(committed_actions),
@@ -185,7 +287,7 @@ def main():
                       max(abs(float(value)) for action in actions for value in action),
                       flush=True)
                 if not args.motion:
-                    print(status["mode"], obs["id"], "chunk_steps", len(actions),
+                    print(status["mode"], obs["id"], "chunk_steps", len(committed_actions),
                           "planned_duration_s", plan["duration_s"], "executed", False,
                           flush=True)
                     continue

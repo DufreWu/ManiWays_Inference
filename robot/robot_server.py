@@ -2,6 +2,7 @@
 
 import argparse
 from collections import OrderedDict
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -102,6 +103,42 @@ class ControllerBridge:
         if line != "done":
             raise RuntimeError(f"controller rejected trajectory: {line}")
 
+    def queue_trajectory(self, plan, start_q):
+        targets = plan["chunk_targets"]
+        durations = plan["chunk_durations"]
+        velocities = plan["chunk_velocities"]
+        accelerations = plan["chunk_accelerations"]
+        values = [*joints(start_q), str(len(targets))]
+        for index, target in enumerate(targets):
+            segment = [durations[index], *target,
+                       *velocities[index], *velocities[index + 1],
+                       *accelerations[index], *accelerations[index + 1]]
+            values.extend(segment)
+        line = self._request("queue " + " ".join(map(str, values)))
+        if not line.startswith("queued "):
+            raise RuntimeError(f"controller rejected queued trajectory: {line}")
+        return int(line.split()[1])
+
+    def next_queued_segment(self):
+        line = self._request("queue-next")
+        if line != "done":
+            raise RuntimeError(f"controller rejected queued segment: {line}")
+
+    def closed_loop_status(self):
+        line = self._request("closed-loop-status")
+        if line.startswith("error "):
+            raise RuntimeError(f"closed-loop controller failed: {line[6:]}")
+        if line.startswith("active "):
+            return {"state": "active", "depth": int(line.split()[1])}
+        if line in ("completed", "idle"):
+            return {"state": line, "depth": 0}
+        raise RuntimeError(f"controller returned invalid closed-loop status: {line}")
+
+    def clear_trajectory_queue(self):
+        line = self._request("queue-clear")
+        if line != "cleared":
+            raise RuntimeError(f"controller rejected queue clear: {line}")
+
     def close(self):
         if self.process.poll() is None:
             self.process.terminate()
@@ -115,6 +152,7 @@ class RobotBackend:
     def __init__(self, mode, cfg, *, executable=None, robot_ip=None, enable_motion=False):
         enable_trajectory = bool(cfg.get("_enable_trajectory", False))
         enable_model_chunk = bool(cfg.get("_enable_model_chunk", False))
+        enable_hardware_closed_loop = bool(cfg.get("_enable_hardware_closed_loop", False))
         if mode not in MODES:
             raise ValueError(f"unsupported mode {mode!r}")
         if mode == "hardware" and not enable_motion:
@@ -126,6 +164,7 @@ class RobotBackend:
         self.enable_motion = enable_motion
         self.enable_trajectory = enable_trajectory
         self.enable_model_chunk = enable_model_chunk
+        self.enable_hardware_closed_loop = enable_hardware_closed_loop
         self.q = list(cfg.get("initial_q", [0.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0]))
         joints(self.q)
         self.lock = threading.Lock()
@@ -143,6 +182,10 @@ class RobotBackend:
         self._state_snapshots = OrderedDict()
         self._validated_commands = OrderedDict()
         self._consumed_commands = OrderedDict()
+        self._simulator_queue_endpoint = list(self.q)
+        self._simulator_queue_segments = 0
+        self._simulator_queue_durations = deque()
+        self._simulator_queue_consume_active = False
 
     def close(self):
         if self.controller:
@@ -450,6 +493,91 @@ class RobotBackend:
                 self.last_action_at = time.monotonic()
             return result
 
+    def queue_chunk(self, actions, interval_s, expected_q):
+        with self.lock:
+            hardware = self.mode == "hardware"
+            if hardware and not (self.enable_motion and self.enable_hardware_closed_loop):
+                raise SafetyError("hardware closed-loop execution is not enabled")
+            if self.mode not in ("mock", "hardware") or self.controller is None:
+                raise SafetyError("closed-loop trajectory queue requires simulator or gated hardware")
+            start = joints(expected_q)
+            tolerance = float(self.cfg["expected_state_tolerance_rad"])
+            if hardware and self._simulator_queue_segments == 0:
+                status = self.controller.closed_loop_status()
+                if status["state"] != "idle":
+                    raise SafetyError("hardware closed-loop controller is not idle")
+                observed = self.controller.state()
+                if any(abs(a - b) > tolerance for a, b in zip(start, observed)):
+                    raise SafetyError("robot state changed before hardware closed-loop start")
+                self._simulator_queue_endpoint = list(observed)
+                start = list(observed)
+            if any(abs(a - b) > tolerance for a, b in zip(start, self._simulator_queue_endpoint)):
+                raise SafetyError("queued window does not continue from the simulator endpoint")
+            checked = [joints(action) for action in actions]
+            planned = plan_chunk(
+                start, absolute_targets(start, checked), interval_s=float(interval_s),
+                velocity_limit_rad_s=float(self.cfg["max_velocity_rad_s"]),
+                acceleration_limit_rad_s2=float(self.cfg["max_acceleration_rad_s2"]),
+                low=self.cfg["hardware_min" if hardware else "sim_min"],
+                high=self.cfg["hardware_max" if hardware else "sim_max"],
+            )
+            validate_trajectory(
+                planned,
+                velocity_limit_rad_s=float(self.cfg["max_velocity_rad_s"]),
+                acceleration_limit_rad_s2=float(self.cfg["max_acceleration_rad_s2"]),
+            )
+            command = {
+                "chunk_targets": planned.targets.tolist(),
+                "chunk_durations": planned.segment_duration_s.tolist(),
+                "chunk_velocities": planned.knot_velocity.tolist(),
+                "chunk_accelerations": planned.knot_acceleration.tolist(),
+            }
+            if hardware:
+                status = self.controller.closed_loop_status()
+                if status["state"] not in ("idle", "active"):
+                    raise SafetyError("hardware closed-loop controller has already stopped")
+            depth = self.controller.queue_trajectory(command, start)
+            self._simulator_queue_endpoint = planned.targets[-1].tolist()
+            self._simulator_queue_segments += len(checked)
+            if not hardware:
+                self._simulator_queue_durations.extend(planned.segment_duration_s.tolist())
+            return {
+                "queued": True, "depth": depth, "segments": len(checked),
+                "target_q": self._simulator_queue_endpoint,
+                "duration_s": planned.duration_s,
+            }
+
+    def closed_loop_status(self):
+        with self.lock:
+            if self.mode != "hardware" or self.controller is None:
+                raise SafetyError("hardware closed-loop status is unavailable")
+            result = self.controller.closed_loop_status()
+            result["endpoint_q"] = list(self._simulator_queue_endpoint)
+            return result
+
+    def next_queued_segment(self):
+        with self.lock:
+            if self.mode != "mock" or self.controller is None or not self._simulator_queue_segments:
+                raise SafetyError("simulator trajectory queue is empty")
+            if self._simulator_queue_consume_active:
+                raise SafetyError("simulator trajectory segment already executing")
+            self._simulator_queue_consume_active = True
+            duration_s = self._simulator_queue_durations[0]
+            simulator_time_scale = float(self.cfg.get("_simulator_time_scale", 1.0))
+        try:
+            time.sleep(duration_s / simulator_time_scale)
+            with self.lock:
+                self.controller.next_queued_segment()
+                self._simulator_queue_durations.popleft()
+                self._simulator_queue_segments -= 1
+                self.q = self.controller.state()
+                return {"executed": True, "q": list(self.q),
+                        "remaining_segments": self._simulator_queue_segments,
+                        "duration_s": duration_s}
+        finally:
+            with self.lock:
+                self._simulator_queue_consume_active = False
+
 
 class Handler(BaseHTTPRequestHandler):
     def _json(self, status, payload):
@@ -478,6 +606,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, self.server.backend.state())
             if self.path in ("/status", "/health"):
                 return self._json(200, self.server.backend.status())
+            if self.path == "/trajectory/closed-loop-status":
+                return self._json(200, self.server.backend.closed_loop_status())
             self._json(404, {"error": "unknown endpoint"})
         except Exception as exc:
             self._json(503, {"error": f"robot controller unavailable: {exc}"})
@@ -503,6 +633,12 @@ class Handler(BaseHTTPRequestHandler):
                     body["actions"], float(body["action_interval_s"]),
                     body.get("expected_q"), body.get("state_id"),
                     body.get("command_id")))
+            if self.path == "/trajectory/queue":
+                return self._json(200, self.server.backend.queue_chunk(
+                    body["actions"], float(body["action_interval_s"]),
+                    body["expected_q"]))
+            if self.path == "/trajectory/queue-next":
+                return self._json(200, self.server.backend.next_queued_segment())
             self._json(404, {"error": "unknown endpoint"})
         except SafetyError as exc:
             self._json(422, {"error": str(exc)})
@@ -531,10 +667,14 @@ def main():
                         default=ROOT / "build" / "franka_controller")
     parser.add_argument("--simulator", action="store_true",
                         help="use the C++ simulator for mock trajectory execution")
+    parser.add_argument("--simulator-time-scale", type=float, default=1.0,
+                        help="accelerate mock-only queued timing by this factor")
     parser.add_argument("--enable-trajectory", action="store_true",
                         help="enable one-segment hardware trajectory motion")
     parser.add_argument("--enable-model-chunk", action="store_true",
                         help="enable one explicitly confirmed model-generated chunk")
+    parser.add_argument("--enable-hardware-closed-loop", action="store_true",
+                        help="enable appendable hardware closed-loop after explicit client confirmation")
     parser.add_argument("--enable-motion", action="store_true")
     args = parser.parse_args()
     net, cfg = config("network"), config("robot")
@@ -548,9 +688,18 @@ def main():
         parser.error("--enable-trajectory requires hardware --enable-motion")
     if args.enable_model_chunk and (args.mode != "hardware" or not args.enable_motion):
         parser.error("--enable-model-chunk requires hardware --enable-motion")
+    if args.enable_hardware_closed_loop and (
+        args.mode != "hardware" or not args.enable_motion or not args.enable_model_chunk
+    ):
+        parser.error("--enable-hardware-closed-loop requires hardware --enable-motion --enable-model-chunk")
+    if not math.isfinite(args.simulator_time_scale) or args.simulator_time_scale <= 0:
+        parser.error("--simulator-time-scale must be finite and positive")
+    if args.simulator_time_scale != 1.0 and not args.simulator:
+        parser.error("--simulator-time-scale requires --simulator")
     cfg = dict(cfg)
     cfg["_enable_trajectory"] = bool(args.enable_trajectory)
     cfg["_enable_model_chunk"] = bool(args.enable_model_chunk)
+    cfg["_enable_hardware_closed_loop"] = bool(args.enable_hardware_closed_loop)
     backend = RobotBackend(
         args.mode, cfg,
         executable=args.controller if args.mode in ("read-only", "hardware") or args.simulator else None,

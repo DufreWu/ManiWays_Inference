@@ -112,8 +112,14 @@ def plan_chunk(
         raise ValueError("joint lower bounds must be below upper bounds")
     if (origin < lower).any() or (origin > upper).any():
         raise ValueError("trajectory start is outside joint limits")
-    if (goals < lower).any() or (goals > upper).any():
-        raise ValueError("trajectory target is outside joint limits")
+    outside = np.argwhere((goals < lower) | (goals > upper))
+    if len(outside):
+        step_index, joint_index = map(int, outside[0])
+        raise ValueError(
+            "trajectory target is outside joint limits: "
+            f"step={step_index + 1} J{joint_index + 1}={goals[step_index, joint_index]:.9f} "
+            f"range=[{lower[joint_index]:.6f}, {upper[joint_index]:.6f}]"
+        )
 
     previous = np.vstack((origin, goals[:-1]))
     deltas = np.abs(goals - previous)
