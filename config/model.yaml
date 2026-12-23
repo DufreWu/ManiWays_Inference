@@ -2,7 +2,7 @@
 # rdt requires a verified ManiWays-specific implementation; a standard RDT runner
 # is intentionally not accepted for this checkpoint.
 mode: pickcube
-checkpoint_path: /home/tiers/models/rdt/A028-K4
+checkpoint_path: /home/tiers/models/rdt/A033_real_R5
 weights: ema
 # Prefer the second physical NVIDIA GPU (index 1). Set CUDA_VISIBLE_DEVICES
 # before launching if the process must see a different enumeration.
@@ -42,10 +42,10 @@ output:
   gripper_output_index: 7
 
 # Colleague checkpoint runtime. Keep its code inside the repository so RTX does
-# not depend on another user's home directory.
+# not depend on another user's home director.
 pickcube:
   source_path: server/maniways_rdt/inference
-  checkpoint_path: /home/tiers/models/rdt/A028-K4
+  checkpoint_path: /home/tiers/models/rdt/A033_real_R5
   weights: ema
   device: cuda:1
   precision: fp32
