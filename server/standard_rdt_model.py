@@ -99,7 +99,7 @@ class StandardRDTModel:
             state = state["state_dict"]
         self.model.load_state_dict(state, strict=True)
         del state
-        self.model.to(self.device).eval().requires_grad_(False)
+        self.model.to(self.device, dtype=self.dtype).eval().requires_grad_(False)
 
         language = torch.load(
             reference / "data_contract" / "language.pt",
