@@ -217,3 +217,49 @@ class RuntimeTests(unittest.TestCase):
             check_window(plan, config("robot"), True)
         with self.assertRaisesRegex(ValueError, "collision"):
             check_window(plan, dict(config("robot"), hardware_jerk_rad_s3=1), True)
+
+    def test_slow_encoding_does_not_block_history_sampling(self):
+        import time
+        from common import VIEWS
+        from jetson.buffers import ObservationProcessor
+
+        class SlowCamera:
+            captures = 0
+
+            def capture_rgb(self):
+                self.captures += 1
+                now = time.time_ns()
+                self.last_capture_metadata = {k: {"timestamp_ns": now} for k in VIEWS}
+                return self.captures
+
+            def encode_frames(self, pixels):
+                time.sleep(.09)
+                return {k: str(pixels) for k in VIEWS}
+
+        camera = SlowCamera()
+        cfg = dict(config("camera"), pickcube_lossless=True)
+        with ObservationProcessor(camera, self.simulator(), cfg, config("robot"), False) as stream:
+            stream.observe("pick", False)
+            _, obs, _ = stream.observe("pick", True)
+            previous, current = obs["image_history"]
+            self.assertLess(int(previous["front"]), int(current["front"]))
+            self.assertGreater(camera.captures, int(current["front"]))
+            self.assertTrue(all(25 <= x <= 75 for x in stream.last_sync["history_ms"]))
+
+    def test_match_checks_each_camera_and_skips_bad_nearest_pair(self):
+        from common import VIEWS
+        from jetson.buffers import ObservationProcessor
+        stream = ObservationProcessor(None, None, config("camera"), config("robot"), False)
+        stream.offset = 0
+        def add(name, ms):
+            meta = {k: {"timestamp_ns": v*1000000} for k, v in zip(VIEWS, ms)}
+            stream.images.push(sum(ms)/3000, (name, meta))
+        add("valid", [936, 936, 936])
+        add("bad", [930, 960, 960])
+        add("current", [1010, 995, 995])
+        stream.states.push(1., {"_uncertainty_s": .001})
+        match = stream._match(.99, True)
+        self.assertEqual(match[3], "valid")
+        stream.images.items.popleft()
+        self.assertIsNone(stream._match(.99, True))
+        self.assertIn("History 2", stream.wait_reason)

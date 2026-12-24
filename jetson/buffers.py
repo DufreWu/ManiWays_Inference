@@ -43,18 +43,28 @@ class ObservationProcessor:
         self.error = None
         self.threads = []
         self.last_stamps = {}
+        self.deferred = bool(camera_cfg.get("pickcube_lossless") and
+                             callable(getattr(cameras, "capture_rgb", None)))
+        self.last_sync = {}
+        self.camera_stats = "no camera samples"
+        self.state_stats = "no state samples"
         self.offset = time.monotonic() - time.time()
 
     def _images(self):
-        images = self.cameras.capture()
+        begin = time.monotonic()
+        images = self.cameras.capture_rgb() if self.deferred else self.cameras.capture()
         metadata = self.cameras.last_capture_metadata
         if self.live:
             require_live_cameras(metadata, self.camera_cfg, self.age)
         stamps = {name: metadata[name]["timestamp_ns"] for name in VIEWS}
         if any(stamps[k] <= self.last_stamps.get(k, 0) for k in stamps):
             raise ValueError("camera timestamp repeated or reversed")
+        gaps = [round((stamps[k]-self.last_stamps[k])/1e6, 1) for k in VIEWS if k in self.last_stamps]
         self.last_stamps = stamps
-        if (max(stamps.values()) - min(stamps.values())) / 1e9 > self.skew:
+        spread = (max(stamps.values()) - min(stamps.values())) / 1e9
+        self.camera_stats = (f"grab_ms={(time.monotonic()-begin)*1000:.1f} "
+                             f"frame_gaps_ms={gaps} camera_skew_ms={spread*1000:.1f}")
+        if spread > self.skew:
             return None
         stamp = sum(stamps.values()) / 3e9 + self.offset
         if not -self.skew <= time.monotonic() - stamp <= self.age:
@@ -76,6 +86,7 @@ class ObservationProcessor:
         if not math.isfinite(state["gripper_position_m"]) or state["gripper_position_m"] < 0:
             raise ValueError("invalid measured gripper position")
         age = state["feedback_age_s"]
+        self.state_stats = f"state_rtt_ms={(after-before)*1000:.1f} feedback_age_ms={age*1000:.1f}"
         if not 0 <= age <= self.age or after - before > 2*self.skew:
             return None
         # Server feedback_age_s includes its wait for the gripper. Only the
@@ -122,38 +133,75 @@ class ObservationProcessor:
                 raise RuntimeError("observation stream closed")
             for history in (self.images, self.states):
                 if history.items and time.monotonic() - history.items[-1][0] > self.age:
-                    raise TimeoutError("observation stream stale")
+                    stream = "image" if history is self.images else "state"
+                    raise TimeoutError(f"{stream} stream stale: {self.camera_stats} {self.state_stats}")
+
+    def _match(self, start, history):
+        tolerance = min(self.period, self.interval/2)
+        reason = "waiting for a fresh camera triplet"
+        for stamp, (images, metadata) in reversed(self.images.items):
+            if stamp < start:
+                break
+            previous, gaps = None, []
+            if history:
+                # The closest mean timestamp can hide a dropped frame on one view.
+                candidates = sorted(self.images.items, key=lambda x: abs(stamp-self.interval-x[0]))
+                for old, (prior, meta) in candidates:
+                    if old >= stamp:
+                        continue
+                    gaps = [(metadata[k]["timestamp_ns"]-meta[k]["timestamp_ns"])/1e9 for k in VIEWS]
+                    if all(abs(dt-self.interval) <= tolerance + 1e-12 for dt in gaps):
+                        previous = prior
+                        break
+                if previous is None:
+                    reason = f"no History 2 pair within {self.interval*1000:.0f}±{tolerance*1000:.0f} ms"
+                    continue
+            times = [metadata[k]["timestamp_ns"]/1e9 + self.offset for k in VIEWS]
+            def skew(sample):
+                t, state = sample
+                return max(abs(v-t) for v in times) + state["_uncertainty_s"]
+            sample = min(self.states.items, key=skew, default=None)
+            if sample is None:
+                reason = "no accepted state"
+                continue
+            if skew(sample) > self.skew:
+                reason = f"state skew {skew(sample)*1000:.1f} ms exceeds {self.skew*1000:.1f} ms"
+                continue
+            self.last_sync = dict(history_ms=[round(dt*1000, 1) for dt in gaps],
+                                  state_skew_ms=round(skew(sample)*1000, 1))
+            return min(stamp, sample[0]), images, metadata, previous, sample[1]
+        self.wait_reason = reason
+        return None
 
     def observe(self, instruction, history):
         start = time.monotonic()
+        self.wait_reason = "observation deadline exceeded"
         with self.changed:
             while True:
                 self.check()
+                match = self._match(start, history)
                 remaining = start + self.age - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("no synchronized observation")
-                if self.images.items:
-                    stamp, (images, metadata) = self.images.items[-1]
-                    state_sample = self.states.nearest(stamp, self.skew)
-                    pair = self.images.nearest(stamp-self.interval, min(self.period, self.interval/2))
-                    if state_sample and any(
-                            abs(metadata[k]["timestamp_ns"]/1e9 + self.offset - state_sample[0])
-                            + state_sample[1]["_uncertainty_s"] > self.skew for k in VIEWS):
-                        state_sample = None
-                    if stamp >= start and state_sample and (not history or pair):
-                        _, state = state_sample
-                        previous = pair[1][0] if history else None
-                        if history and any(abs((metadata[k]["timestamp_ns"] -
-                                pair[1][1][k]["timestamp_ns"])/1e9 - self.interval) >
-                                min(self.period, self.interval/2) for k in VIEWS):
-                            self.changed.wait(remaining)
-                            continue
-                        break
+                    raise TimeoutError(f"no synchronized observation: {self.wait_reason}; "
+                                       f"{self.camera_stats} {self.state_stats} "
+                                       f"images={len(self.images.items)} states={len(self.states.items)}")
+                if match is not None:
+                    break
                 self.changed.wait(remaining)
+        stamp, images, metadata, previous, state = match
+        if self.deferred:
+            begin = time.monotonic()
+            images = self.cameras.encode_frames(images)
+            if previous is not None:
+                previous = self.cameras.encode_frames(previous)
+            self.last_sync["encode_ms"] = round((time.monotonic()-begin)*1000, 1)
+        self.check()
+        if time.monotonic() - stamp > self.age:
+            raise TimeoutError(f"observation expired during encoding: {self.last_sync}")
         if self.projection:
             previous, images = self.projection(previous, images, metadata, state)
         obs = dict(id=uuid.uuid4().hex, instruction=instruction, images=images,
                    image_history=[previous, images], camera_metadata=metadata,
                    q=state["q"], robot_state_id=state["state_id"],
                    gripper_position_m=state["gripper_position_m"])
-        return min(stamp, state_sample[0]), obs, state.get("closed_loop")
+        return stamp, obs, state.get("closed_loop")

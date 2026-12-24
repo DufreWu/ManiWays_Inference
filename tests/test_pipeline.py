@@ -774,3 +774,40 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(positions, [.04, .04, 0.])
         self.assertTrue(backend.state()["gripper_is_grasped"])
         self.assertEqual(backend.closed_loop_status()["completed_windows"], 2)
+
+    def test_trace_keeps_raw_h64_and_rejections(self):
+        policy, url = self.pickcube_server()
+        backend = RobotBackend("dry-run", config("robot"))
+        self.addCleanup(backend.close)
+        server = create_robot_server("127.0.0.1", 0, backend)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        network = dict(config("network"), port=int(url.rsplit(":", 1)[1]),
+                       robot_server_port=server.server_port)
+        settings = {"network": network, "camera": dict(config("camera"), width=384, height=384)}
+        predict = policy.predict
+
+        def reject(qpos, previous, current):
+            values = predict(qpos, previous, current)
+            values[-1, 2] += .01
+            values[:, 7] = 1.0105278491973877 if previous is None else 1.002
+            return values
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp)/"trace.jsonl"
+            with patch.object(policy, "predict", reject), \
+                    patch("jetson.vla_client.config", lambda name: settings.get(name) or config(name)), \
+                    patch("sys.argv", ["vla_client", "--local", "--dry-run", "--steps", "2",
+                                       "--trace-jsonl", str(trace)]), patch("sys.stdout", io.StringIO()) as log:
+                with self.assertRaisesRegex(SystemExit, "timing rejected 1/2, gripper rejected 1/2"):
+                    vla_client.main()
+            rows = [json.loads(line) for line in trace.read_text().splitlines()]
+            self.assertEqual([r["has_history"] for r in rows], [False, True])
+            self.assertEqual(rows[0]["reply"]["actions"][0][7], 1.0105278491973877)
+            self.assertEqual(rows[1]["reply"]["actions"][0][7], 1.002)
+            self.assertEqual(len(backend._validated_commands), 0)
+            self.assertNotIn("images", rows[0])
+            for section in ("Steps 1-3:", "Steps 4-61:", "Steps 62-64:"):
+                self.assertIn(section, log.getvalue())
+            self.assertEqual(backend.actions_executed, 0)

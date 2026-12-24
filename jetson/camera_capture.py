@@ -121,6 +121,10 @@ class Cameras:
         self.streams.clear()
 
     def capture(self):
+        return self.encode_frames(self.capture_rgb())
+
+    def capture_rgb(self):
+        """Own the pixels before the SDK releases its Mat. Keep encoding off the grab loop."""
         if self.streams:
             for name, stream in self.streams.items():
                 status = stream["camera"].grab()
@@ -143,10 +147,8 @@ class Cameras:
                 frame = np.asarray(image.get_data())
                 if frame.ndim != 3 or frame.shape[2] < 3:
                     raise RuntimeError(f"invalid RGB image returned by {name}")
-                frame = frame[:, :, :3]
-                if frame.shape[2] == 3:
-                    # The ZED LEFT view is BGRA/BGR on CPU memory; convert to RGB.
-                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                # cvtColor owns its output and drops the ZED alpha channel.
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 timestamp = camera.get_timestamp(self._sl.TIME_REFERENCE.IMAGE)
                 timestamp_ns = int(timestamp.get_nanoseconds())
                 camera_metadata = {
@@ -165,6 +167,14 @@ class Cameras:
                     "calibration": None,
                 }
 
+            frames[name] = frame
+            metadata[name] = camera_metadata
+        self.last_capture_metadata = metadata
+        return frames
+
+    def encode_frames(self, pixels):
+        frames = {}
+        for name, frame in pixels.items():
             if self.cfg.get("pickcube_lossless"):
                 from pickcube_views import PickCubeViews
                 frame = PickCubeViews.training_view(frame, name)
@@ -178,6 +188,4 @@ class Cameras:
             if not ok:
                 raise RuntimeError("image encoding failed")
             frames[name] = base64.b64encode(data).decode("ascii")
-            metadata[name] = camera_metadata
-        self.last_capture_metadata = metadata
         return frames

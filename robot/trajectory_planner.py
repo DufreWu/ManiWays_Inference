@@ -139,8 +139,9 @@ def plan_chunk(
         velocities, accelerations,
     )
     times, _, speed, accel = sample_curve(candidate)
-    def peak(values, offset=0):
-        i, j = np.unravel_index(values[offset:].argmax(), values[offset:].shape)
+    def peak(values, offset=0, stop=None):
+        region = values[offset:stop]
+        i, j = np.unravel_index(region.argmax(), region.shape)
         i += offset
         return float(values[i, j]), (times[i], j)
 
@@ -167,6 +168,16 @@ def plan_chunk(
                 f"velocity={later_speed:.6f} rad/s ({location(later_speed_at)}), "
                 f"acceleration={later_accel:.6f} rad/s^2 ({location(later_accel_at)})"
             )
+        # Endpoint derivative constraints affect neighboring knots. Inspect
+        # sections of this same curve without fitting new stops at each cut.
+        if len(goals) > 6 and interval_s >= .001:
+            for first, last in ((1, 3), (4, len(goals)-3), (len(goals)-2, len(goals))):
+                begin = np.searchsorted(times, starts[first-1])
+                end = np.searchsorted(times, starts[last]) if last < len(goals) else len(times)
+                v, v_at = peak(speed, begin, end)
+                a, a_at = peak(accel, begin, end)
+                later += (f". Steps {first}-{last}: v={v:.6f} rad/s ({location(v_at)}), "
+                          f"a={a:.6f} rad/s^2 ({location(a_at)})")
         raise ValueError(
             "model action timing is dynamically infeasible at the configured "
             f"{interval_s:.6f} s interval; time scaling is disabled for model execution. "

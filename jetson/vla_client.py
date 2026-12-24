@@ -18,7 +18,11 @@ from .closed_loop import (
 )
 from .maniways_h64_adapter import native_h64_actions
 from .observation_manager import observe, require_live_cameras
-from .robot_client import RobotClient, RobotClientError
+from .robot_client import InvalidGripperPrediction, RobotClient, RobotClientError
+
+
+class TimingRejected(SystemExit):
+    """Only a completed offline comparison may continue to the next dry-run sample."""
 
 
 def _preview_chunk(client, actions, interval, state, cfg, observed_q):
@@ -58,7 +62,7 @@ def _preview_chunk(client, actions, interval, state, cfg, observed_q):
         validate_trajectory(preview, **limits)
     except ValueError as exc:
         raise SystemExit(f"Offline preview failed: {exc}") from None
-    raise SystemExit(
+    raise TimingRejected(
         f"Offline preview only (Jetson limits): {interval * len(actions):.3f}s -> "
         f"{preview.duration_s:.3f}s, {preview.segment_duration_s[0]:.6f}s/step. "
         "Original trajectory rejected. No retimed commands sent."
@@ -272,10 +276,13 @@ def main():
                         help="number of model steps committed per closed-loop window")
     parser.add_argument("--dry-run", action="store_true",
                         help="validate actions without executing them")
+    parser.add_argument("--trace-jsonl", help="append raw actions and state to a local dry-run trace")
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--instruction", default=config("model")["instruction"],
                         help="defaults to the checkpoint instruction in config/model.yaml")
     args = parser.parse_args()
+    if args.trace_jsonl and (not args.dry_run or args.vla_chunk or args.vla_single_step):
+        parser.error("--trace-jsonl requires plain --dry-run")
     if args.hardware and not args.cameras:
         parser.error("hardware requires --cameras")
     if args.motion and args.dry_run:
@@ -363,6 +370,8 @@ def main():
             run_closed_loop(args, status, robot, robot_client, new_task, window_steps)
             return
         task = new_task()
+        gripper_rejected = 0
+        rejected = 0
         for _ in range(args.steps):
             print("VLA client: capturing observation and requesting RTX inference", flush=True)
             started, obs, _, reply = task.request()
@@ -493,10 +502,30 @@ def main():
                 actions = reply.get("actions")
                 if reply.get("id") != obs["id"] or not isinstance(actions, list) or not actions:
                     raise ValueError("invalid trajectory response")
+                if args.trace_jsonl:
+                    trace = dict(id=obs["id"], task_id=task.task_id, observed_q=obs["q"],
+                                 has_history=obs["image_history"][0] is not None,
+                                 state=fresh_state, reply=reply, robot_config=robot)
+                    with open(args.trace_jsonl, "a", encoding="utf-8") as out:
+                        out.write(json.dumps(trace, allow_nan=False) + "\n")
                 if reply.get("model_mode") == "pickcube":
                     actions = _pickcube_preview_actions(actions)
-                plan = _preview_chunk(robot_client, actions, reply["action_interval_s"],
-                                      fresh_state, robot, obs["q"])
+                try:
+                    plan = _preview_chunk(robot_client, actions, reply["action_interval_s"],
+                                          fresh_state, robot, obs["q"])
+                except InvalidGripperPrediction as exc:
+                    if not args.trace_jsonl or reply.get("model_mode") != "pickcube":
+                        raise
+                    gripper_rejected += 1
+                    print(f"{obs['id']} history={trace['has_history']} {exc}. "
+                          "Raw prediction saved; no validation request sent.", flush=True)
+                    continue
+                except TimingRejected as exc:
+                    if not args.trace_jsonl:
+                        raise
+                    rejected += 1
+                    print(f"{obs['id']} history={trace['has_history']} {exc}", flush=True)
+                    continue
                 print(status["mode"], obs["id"], "chunk_steps", len(actions),
                       "planned_duration_s", plan["duration_s"], "executed", False,
                       flush=True)
@@ -521,6 +550,9 @@ def main():
             print(status["mode"], obs["id"], "q", obs["q"], "delta", delta,
                   "duration_s", duration, "executed", result.get("executed", False),
                   flush=True)
+        if rejected or gripper_rejected:
+            raise SystemExit(f"Dry-run timing rejected {rejected}/{args.steps}, "
+                             f"gripper rejected {gripper_rejected}/{args.steps}. Trace: {args.trace_jsonl}")
 
 
 if __name__ == "__main__":

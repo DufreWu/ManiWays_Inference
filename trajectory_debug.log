@@ -1,0 +1,36 @@
+VLA client: opening cameras
+[2026-12-24 12:40:43 UTC][ZED][INFO] Logging level INFO
+[2026-12-24 12:40:45 UTC][ZED][INFO] [Init]  Depth mode: NONE
+[2026-12-24 12:40:46 UTC][ZED][INFO] [Init]  Camera successfully opened.
+[2026-12-24 12:40:46 UTC][ZED][INFO] [Init]  Camera FW version: 1523
+[2026-12-24 12:40:46 UTC][ZED][INFO] [Init]  Video mode: HD720@30
+[2026-12-24 12:40:46 UTC][ZED][INFO] [Init]  Serial Number: S/N 34227578
+[2026-12-24 12:40:46 UTC][ZED][INFO] Logging level INFO
+[2026-12-24 12:40:48 UTC][ZED][INFO] [Init]  Depth mode: NONE
+[2026-12-24 12:40:49 UTC][ZED][INFO] [Init]  Camera successfully opened.
+[2026-12-24 12:40:49 UTC][ZED][INFO] [Init]  Camera FW version: 1523
+[2026-12-24 12:40:49 UTC][ZED][INFO] [Init]  Video mode: HD720@30
+[2026-12-24 12:40:49 UTC][ZED][INFO] [Init]  Serial Number: S/N 37398307
+[2026-12-24 12:40:49 UTC][ZED][INFO] Logging level INFO
+[2026-12-24 12:40:50 UTC][ZED][INFO] [Init]  Depth mode: NONE
+[2026-12-24 12:40:51 UTC][ZED][INFO] [Init]  Camera successfully opened.
+[2026-12-24 12:40:51 UTC][ZED][INFO] [Init]  Camera FW version: 1523
+[2026-12-24 12:40:51 UTC][ZED][INFO] [Init]  Video mode: HD720@30
+[2026-12-24 12:40:51 UTC][ZED][INFO] [Init]  Serial Number: S/N 13448032
+VLA client: cameras ready
+VLA client: capturing observation and requesting RTX inference
+VLA client: RTX inference complete
+Traceback (most recent call last):
+  File "/usr/lib/python3.8/runpy.py", line 194, in _run_module_as_main
+    return _run_code(code, main_globals, None,
+  File "/usr/lib/python3.8/runpy.py", line 87, in _run_code
+    exec(code, run_globals)
+  File "/home/user/ManiWays_Inference/jetson/vla_client.py", line 550, in <module>
+    main()
+  File "/home/user/ManiWays_Inference/jetson/vla_client.py", line 513, in main
+    plan = _preview_chunk(robot_client, actions, reply["action_interval_s"],
+  File "/home/user/ManiWays_Inference/jetson/vla_client.py", line 31, in _preview_chunk
+    return client.validate_chunk(actions, interval, state["q"], state["state_id"])
+  File "/home/user/ManiWays_Inference/jetson/robot_client.py", line 86, in validate_chunk
+    raise RobotClientError(
+jetson.robot_client.RobotClientError: Invalid gripper prediction at step 1/64: 1.0002875328063965 (expected finite value in [-1, 1]); invalid steps=64, finite range=[1.0002875328063965, 1.0105278491973877]

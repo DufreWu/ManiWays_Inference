@@ -11,6 +11,10 @@ class RobotClientError(RuntimeError):
     pass
 
 
+class InvalidGripperPrediction(RobotClientError):
+    """Local validation failure before any HTTP request."""
+
+
 class RobotClient:
     def __init__(self, host, port, timeout_s=2.0):
         self.base_url = f"http://{host}:{int(port)}"
@@ -83,7 +87,7 @@ class RobotClient:
         if invalid:
             step, value = invalid[0]
             bounds = f"[{min(finite)}, {max(finite)}]" if finite else "none"
-            raise RobotClientError(
+            raise InvalidGripperPrediction(
                 f"Invalid gripper prediction at step {step}/{len(payload['actions'])}: "
                 f"{value!r} (expected finite value in [-1, 1]); "
                 f"invalid steps={len(invalid)}, finite range={bounds}"
