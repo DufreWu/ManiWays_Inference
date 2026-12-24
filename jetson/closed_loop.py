@@ -199,6 +199,18 @@ class Prediction:
     accepted_steps: int | None = None
 
 
+class GripperRangeError(ValueError):
+    """Finite gripper overshoot in an otherwise well-formed action array."""
+
+    def __init__(self, values):
+        bad = [i for i, g in enumerate(values) if not -1 <= g <= 1]
+        first = bad[0]
+        super().__init__(
+            f"invalid normalized gripper command at step {first+1}: {values[first]} "
+            f"invalid_steps={len(bad)}/{len(values)} raw_range=[{min(values)}, {max(values)}]"
+        )
+
+
 def validate_reply(reply, *, request_id, task_id, interval_s):
     """Check that a reply answers this request, in the units the executor expects."""
     if reply.get("id") != request_id:
@@ -227,8 +239,8 @@ def validate_reply(reply, *, request_id, task_id, interval_s):
         if not isinstance(action, list) or len(action) != dimension or not all(
                 type(value) in (int, float) and math.isfinite(value) for value in action):
             raise ValueError(f"expected {dimension} finite values per VLA action")
-        if dimension == 8 and not -1.0 <= action[7] <= 1.0:
-            raise ValueError("invalid normalized gripper command")
+    if dimension == 8 and any(not -1 <= row[7] <= 1 for row in actions):
+        raise GripperRangeError([row[7] for row in actions])
     return actions
 
 

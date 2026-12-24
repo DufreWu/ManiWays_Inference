@@ -152,8 +152,11 @@ def main():
     parser.add_argument("--samples", type=int, default=100, help="realtime probe ticks at 50 ms")
     parser.add_argument("--low-latency", action="store_true",
                         help="read-only experiment: SDK-paced capture and adaptive gripper polling")
-    parser.add_argument("--rtx", type=int, metavar="N", help="time N read-only PickCube requests")
+    parser.add_argument("--rtx", type=int, metavar="N", help="time N read-only inference requests")
+    parser.add_argument("--standard-rdt", action="store_true", help="probe the separate RDT-1B benchmark")
     args = parser.parse_args()
+    if args.standard_rdt and not args.rtx:
+        parser.error("--standard-rdt requires --realtime --rtx N")
     if args.rtx is not None and (not args.realtime or args.rtx < 1):
         parser.error("--rtx needs --realtime and a positive request count")
     if args.low_latency and not args.realtime:
@@ -175,7 +178,7 @@ def main():
                               low_latency=args.low_latency) as stream:
                 if args.rtx:
                     from .rtx_probe import run
-                    return run(stream, net, args.rtx)
+                    return run(stream, net, args.rtx, standard=args.standard_rdt)
                 return probe(stream, args.samples)
     print("All view timings in ms, ordered front / left / wrist.")
     instruction = config("model")["instruction"]

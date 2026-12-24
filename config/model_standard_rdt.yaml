@@ -13,6 +13,7 @@ implementation:
   runtime_mode: standard
 
 inference:
+  port: 8001
   device: cuda:1
   dtype: bfloat16
   local_files_only: true

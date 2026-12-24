@@ -39,6 +39,16 @@ class StandardRDTModel:
         from models.rdt_runner import RDTRunner
 
         architecture = json.loads((root / "config.json").read_text())
+        # Hub exports may nest RDTRunner's config argument under "config".
+        runner_config = architecture.get("config", architecture)
+        if (architecture["action_dim"] != 128 or architecture["pred_horizon"] != 64
+                or runner_config.get("body_style", {}).get("enabled")):
+            raise ValueError("expected standard RDT H64 with 128 unified dimensions")
+        weights = root / "model.safetensors"
+        if not weights.is_file():
+            weights = root / "pytorch_model.bin"
+        if not weights.is_file():
+            raise FileNotFoundError(f"Missing model.safetensors or pytorch_model.bin under {root}")
         training = yaml.safe_load(
             (reference / "data_contract" / "training_config.yaml").read_text()
         )
@@ -84,7 +94,7 @@ class StandardRDTModel:
         self.model = RDTRunner(
             action_dim=int(architecture["action_dim"]),
             pred_horizon=int(architecture["pred_horizon"]),
-            config=architecture,
+            config=runner_config,
             lang_token_dim=int(architecture["lang_token_dim"]),
             img_token_dim=int(architecture["img_token_dim"]),
             state_token_dim=int(architecture["state_token_dim"]),
@@ -94,7 +104,11 @@ class StandardRDTModel:
             img_pos_embed_config=architecture.get("img_pos_embed_config"),
             dtype=self.dtype,
         )
-        state = torch.load(root / "pytorch_model.bin", map_location="cpu")
+        if weights.suffix == ".safetensors":
+            from safetensors.torch import load_file
+            state = load_file(str(weights), device="cpu")
+        else:
+            state = torch.load(weights, map_location="cpu", weights_only=True)
         if isinstance(state, dict) and "state_dict" in state:
             state = state["state_dict"]
         self.model.load_state_dict(state, strict=True)

@@ -6,7 +6,7 @@ from threading import Lock
 import json
 
 from realtime import Block, CAMERAS, VERSION, vector, wire
-from .closed_loop import targets_from_deltas, validate_reply
+from .closed_loop import GripperRangeError, targets_from_deltas, validate_reply
 from .maniways_h64_adapter import native_h64_actions
 
 
@@ -49,7 +49,19 @@ class AsyncRDT:
                 or tuple(reply.get("camera_order", ())) != CAMERAS or reply.get("model_mode") != "pickcube"):
             raise ValueError("wrong inference context, camera order or policy")
         native_h64_actions(reply)
-        actions = validate_reply(reply, request_id=ctx.request_id, task_id=ctx.task_id, interval_s=.05)
+        try:
+            actions = validate_reply(reply, request_id=ctx.request_id, task_id=ctx.task_id, interval_s=.05)
+        except GripperRangeError:
+            # RTX already consumed this observation. Preserve history and verify
+            # style even if the first prediction cannot produce a motion block.
+            self._check_style(reply)
+            raise
+        self._check_style(reply)
+        targets = targets_from_deltas(q, actions)
+        return Block(ctx, tuple(vector(t[:7]) for t in targets), tuple(t[7] for t in targets),
+                     self.z_id, *self.style)
+
+    def _check_style(self, reply):
         z = vector(reply["style_z"], 16)
         style = reply["style"]
         identity = (z, style["source"], style.get("seed"), style.get("reference_id"))
@@ -60,9 +72,7 @@ class AsyncRDT:
         if self.style is not None and identity != self.style:
             raise ValueError("style z changed within task")
         self.style = identity
-        targets = targets_from_deltas(q, actions)
-        return Block(ctx, tuple(vector(t[:7]) for t in targets), tuple(t[7] for t in targets),
-                     sha256(json.dumps(z).encode()).hexdigest()[:16], *identity)
+        self.z_id = sha256(json.dumps(z).encode()).hexdigest()[:16]
 
     def close(self):
         self.worker.shutdown(wait=False)

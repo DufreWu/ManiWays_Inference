@@ -102,6 +102,16 @@ def infer(http, url, observation, timeout_s):
         raise RuntimeError(f"inference request failed after {timeout_s:.1f}s: {exc}") from exc
 
 
+def standard_actions(reply, request_id, task_id):
+    """Validate benchmark wire data. No trajectory construction or submission."""
+    if (reply.get("model_mode") != "standard-rdt-1b"
+            or reply.get("action_semantics") != "joint_delta_rad_plus_gripper"
+            or reply.get("action_interval_s") != .05):
+        raise ValueError("expected standard RDT-1B H64x8 at 20 Hz")
+    native_h64_actions(reply)
+    return validate_reply(reply, request_id=request_id, task_id=task_id, interval_s=.05)
+
+
 def _inference_status(http, inference_url):
     """Return the server's self-description, or None for servers without /status."""
     status_url = inference_url.rsplit("/infer", 1)[0] + "/status"
@@ -351,6 +361,9 @@ def main():
     inference_url = f"http://{inference_host}:{net['port']}/infer"
     http = build_opener(ProxyHandler({}))
     inference_status = _inference_status(http, inference_url)
+    standard = (inference_status or {}).get("model_mode") == "standard-rdt-1b"
+    if standard and (not args.dry_run or args.closed_loop or args.vla_chunk or args.vla_single_step):
+        parser.error("standard RDT benchmark requires plain --dry-run")
     inference_timeout = _inference_timeout(inference_status, net["timeout_s"])
     expected_instruction = (inference_status or {}).get("instruction")
     if expected_instruction is not None and args.instruction != expected_instruction:
@@ -380,7 +393,7 @@ def main():
     camera_cfg = config("camera")
     if args.closed_loop:
         inference_timeout = min(inference_timeout, float(robot["closed_loop_max_observation_age_s"]))
-    if args.cameras and (inference_status or {}).get("model_mode") == "pickcube":
+    if args.cameras and (standard or (inference_status or {}).get("model_mode") == "pickcube"):
         camera_cfg = dict(camera_cfg, pickcube_lossless=True)
     if args.hardware_closed_loop and not camera_cfg.get("pickcube_lossless"):
         parser.error("physical closed loop requires a verified PickCube server")
@@ -410,6 +423,17 @@ def main():
             print("VLA client: capturing observation and requesting RTX inference", flush=True)
             started, obs, _, reply = task.request()
             print("VLA client: RTX inference complete", flush=True)
+            if standard or reply.get("model_mode") == "standard-rdt-1b":
+                if not standard:
+                    raise ValueError("unexpected standard RDT response")
+                if args.trace_jsonl:
+                    with open(args.trace_jsonl, "a", encoding="utf-8") as out:
+                        out.write(json.dumps(dict(id=obs["id"], task_id=task.task_id,
+                            observed_q=obs["q"], reply=reply), allow_nan=False) + "\n")
+                actions = standard_actions(reply, obs["id"], task.task_id)
+                print("standard-rdt-1b", obs["id"], "H64x8 first_delta", actions[0][:7],
+                      "first_grip", actions[0][7], "executed", False, flush=True)
+                continue
             fresh_state = robot_client.state()
             tolerance = float(robot["expected_state_tolerance_rad"])
             if any(abs(float(a) - float(b)) > tolerance
@@ -512,25 +536,6 @@ def main():
                 print(status["mode"], obs["id"], "chunk_steps", len(actions),
                       "planned_duration_s", current_plan["duration_s"],
                       "executed", result.get("executed", False), flush=True)
-                continue
-            if reply.get("model_mode") == "standard-rdt-1b":
-                if not args.dry_run:
-                    raise ValueError("standard RDT benchmark requires --dry-run")
-                actions = reply.get("actions")
-                if reply.get("id") != obs["id"] or not isinstance(actions, list) or not actions:
-                    raise ValueError("invalid standard RDT benchmark response")
-                first = actions[0]
-                if not isinstance(first, list) or len(first) != 7:
-                    raise ValueError("invalid standard RDT benchmark action")
-                plan = robot_client.validate_chunk(
-                    actions, reply.get("action_interval_s", robot["model_action_interval_s"]),
-                    fresh_state["q"], fresh_state["state_id"],
-                )
-                max_delta = max((abs(float(value)), index + 1, float(value))
-                                for index, value in enumerate(first))
-                print("standard-rdt-1b", obs["id"], "q", obs["q"], "first_delta", first,
-                      "max_delta", max_delta, "planned_duration_s", plan["duration_s"],
-                      "executed", False, flush=True)
                 continue
             if args.dry_run and reply.get("action_interval_s"):
                 actions = reply.get("actions")

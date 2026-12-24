@@ -9,7 +9,6 @@ import traceback
 
 from common import config
 from .preprocessing import preprocess
-from .standard_rdt_model import StandardRDTModel
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -27,6 +26,8 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps({
             "model_mode": self.server.model.mode,
             "instruction": self.server.model.expected_instruction,
+            "horizon": self.server.model.horizon,
+            "action_interval_s": self.server.model.action_step_s,
         }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -90,11 +91,18 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description="Standard RDT-1B HTTP benchmark")
     parser.add_argument("--host", default=config("network")["bind"])
-    parser.add_argument("--port", type=int, default=8000)
+    cfg = config("model_standard_rdt")
+    parser.add_argument("--port", type=int, default=cfg["inference"]["port"])
+    parser.add_argument("--device", default=cfg["inference"]["device"])
+    parser.add_argument("--checkpoint", default=cfg["checkpoint_path"])
     args = parser.parse_args()
-    model = StandardRDTModel()
+    from .standard_rdt_model import StandardRDTModel
+    cfg["inference"]["device"] = args.device
+    cfg["checkpoint_path"] = args.checkpoint
+    model = StandardRDTModel(cfg)
     with HTTPServer((args.host, args.port), Handler) as server:
         server.model = model
+        print(f"standard-rdt-1b ready on {args.host}:{args.port} device={model.device}", flush=True)
         server.serve_forever()
 
 

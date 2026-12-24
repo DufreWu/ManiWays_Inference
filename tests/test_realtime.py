@@ -66,6 +66,32 @@ def reply(obs):
 
 
 class Policy(unittest.TestCase):
+    def test_out_of_range_never_produces_a_block_or_hides_style_change(self):
+        from realtime import CAMERAS
+        from jetson.rdt_async import AsyncRDT
+        from jetson.closed_loop import GripperRangeError
+
+        def predict(obs):
+            result = reply(obs)
+            result["actions"][1][7] = 1.0001757144927979
+            result["actions"][2][7] = -1.02
+            if obs["id"] == "second":
+                result["style_z"] = [.2]*16
+            return result
+
+        model = AsyncRDT(predict)
+        self.addCleanup(model.close)
+        images = dict.fromkeys(CAMERAS, "pixels")
+        ctx = Context("t","r","first",100,"s",1,1,0,0)
+        obs = dict(images=images, image_history=[None,images], state_id="s",
+                   camera_order=CAMERAS, q=[.4]*7)
+        with self.assertRaisesRegex(GripperRangeError, "step 2.*invalid_steps=2/64"):
+            model.predict_async(obs,ctx).result(1)
+        obs["image_history"][0] = images
+        with self.assertRaisesRegex(ValueError, "style z changed"):
+            model.predict_async(obs,replace(ctx, request_id="second")).result(1)
+
+
     def test_async_three_requests(self):
         from realtime import CAMERAS
         from jetson.rdt_async import AsyncRDT
@@ -513,3 +539,79 @@ class ReadOnlyProbe(unittest.TestCase):
         self.addCleanup(model.close)
         benchmark(stream, model, "test", 2)
         self.assertEqual(history,[None,dict.fromkeys(CAMERAS,"655000000")])
+
+        from contextlib import redirect_stdout
+        from io import StringIO
+        history.clear()
+        def overshoot(obs):
+            result = predict(obs)
+            if len(history) == 1:
+                for row in result["actions"]:
+                    row[7] = 1.003
+            return result
+        probe_model = AsyncRDT(overshoot)
+        self.addCleanup(probe_model.close)
+        output = StringIO()
+        with redirect_stdout(output):
+            benchmark(stream, probe_model, "test", 3)
+        text = output.getvalue()
+        self.assertIn("invalid_steps=64/64 raw_range=[1.003, 1.003]", text)
+        self.assertIn("timed=3 gripper_rejected=1 valid_predictions=2", text)
+        self.assertIn("warm_total_ms n=2", text)
+        self.assertEqual(text.count("z_id="+probe_model.z_id),3)
+        self.assertEqual([x is None for x in history], [True,False,False])
+
+
+class StandardProbeTests(unittest.TestCase):
+    def test_http_standard_only(self):
+        import threading
+        from http.server import HTTPServer
+        from types import SimpleNamespace
+        from urllib.request import build_opener, ProxyHandler
+        import numpy as np
+        from server.standard_inference_server import Handler
+        from jetson.camera_capture import Cameras
+        from jetson.rtx_probe import StandardProbe
+        from jetson.vla_client import infer, _inference_status
+        from realtime import CAMERAS
+        from jetson.closed_loop import GripperRangeError
+
+        histories = []
+        def predict(images, q, instruction, metadata, history, grip):
+            histories.append(history[0] is None)
+            self.assertEqual(images["wrist"].shape, (384,384,3))
+            return [[0.]*7 + [.7 if len(histories)==1 else 1.02] for _ in range(64)]
+        server = HTTPServer(("127.0.0.1",0),Handler)
+        server.model = SimpleNamespace(mode="standard-rdt-1b", expected_instruction="test",
+            action_semantics="joint_delta_rad_plus_gripper", horizon=64, action_step_s=.05,
+            predict=predict)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/infer"
+        http = build_opener(ProxyHandler({}))
+        self.assertEqual(_inference_status(http,url)["horizon"],64)
+        client = StandardProbe(lambda obs: infer(http,url,obs,2))
+        self.addCleanup(client.close)
+        cameras = Cameras(dict(config("camera"),pickcube_lossless=True),False)
+        frame = cameras.encode_frames(dict.fromkeys(CAMERAS,np.zeros((720,1280,3),np.uint8)))
+        ctx = Context("t","r","first",100,"s",0,0,0,0)
+        obs = dict(images=frame,image_history=[None,frame],instruction="test",state_id="s",
+                   q=[0]*7, gripper_position_m=.04)
+        self.assertIn("first_grip=0.7",client.predict_async(obs,ctx).result(3))
+        obs["image_history"][0] = frame
+        with self.assertRaises(GripperRangeError):
+            client.predict_async(obs,replace(ctx, request_id="second")).result(3)
+        self.assertEqual(histories,[True,False])
+
+    def test_reject_foreign_or_wrong_dimension(self):
+        from jetson.vla_client import standard_actions
+        result = reply(dict(id="a",task_id="t",context={},camera_order=[]))
+        with self.assertRaises(ValueError):
+            standard_actions(result,"a","t")
+        result["model_mode"] = "standard-rdt-1b"
+        with self.assertRaises(ValueError):
+            standard_actions(result,"a","other")
+        result["actions"][63].pop()
+        with self.assertRaises(ValueError):
+            standard_actions(result,"a","t")

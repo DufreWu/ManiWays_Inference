@@ -27,6 +27,24 @@ python3 -m unittest discover -s tests -p test_realtime.py -v
 - update 返回 TaskDecision，阶段或许可改变必须增大 phase_version。plan_grip 返回 GripPlan，last_row 表示最后允许的手臂行，事件行号从 1 开始。每次只承诺至首个夹爪屏障。guard.prepare 返回 GuardResult，曲线从 plan.boundary 开始，每段 Segment.end 包含 q、dq 和 ddq。现有安全门只接受首尾静止、无需另附制动段的原生周期曲线。过期、错版、未对齐、夹爪越界和未通过检查的结果均不会用于下一次提交。
 - 模拟配置为 32 步窗口、6 步预取。实际窗口、提前量和超时从 config/robot.yaml 读取。现场需先验证时钟、反馈频率、连续段对齐、全链路耗时、制动与失联保护。真机开关默认关闭。
 
+## 标准 RDT-1B 只读对照
+
+保持 Panda2018 的 read-only 服务。RTX 使用独立端口 8001，A033 保留 8000。标准权重默认位于 `/home/tiers/models/rdt/standard-rdt-1b`，需要 config.json 和 model.safetensors 或 pytorch_model.bin。可用 --checkpoint 指向其他本地权重目录。选择显存足够的 GPU，默认使用 cuda:1。
+
+RTX 上运行
+
+```bash
+python3 -m server.standard_inference_server --port 8001 --device cuda:1
+```
+
+Jetson 上运行
+
+```bash
+python3 -m jetson.check_sync --realtime --low-latency --standard-rdt --rtx 3
+```
+
+标准模型没有任务 Style z。对照适配器使用 A033 的归一化统计、固定指令嵌入、三路图像几何与两帧历史。只用于测量推理链路和查看 H64×8 输出，不提交轨迹。两次独立运行的实时画面可能不同。
+
 ## 分布式拓扑
 
 | 设备 | 地址 | 职责 |
