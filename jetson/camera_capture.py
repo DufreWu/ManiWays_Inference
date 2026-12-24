@@ -131,6 +131,7 @@ class Cameras:
                 if status != self._sl.ERROR_CODE.SUCCESS:
                     raise RuntimeError(f"grab failed for {name}: {status}")
 
+        self.grab_done_ns = time.monotonic_ns()
         synthetic_stamp = time.time_ns()
         frames = {}
         metadata = {}

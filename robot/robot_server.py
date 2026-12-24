@@ -136,9 +136,10 @@ class ControllerBridge:
 
     def gripper_state(self):
         values = self._request("gripper-feedback").split()
-        if len(values) != 3 or values[1] not in ("0", "1"):
+        if len(values) not in (3, 6) or values[1] not in ("0", "1"):
             raise RuntimeError(f"controller returned invalid gripper state: {' '.join(values)}")
         self.grip_ns = int(values[2])
+        self.grip_timing = dict(zip(("grip_seq", "grip_gap_ns", "grip_read_ns"), map(int, values[3:])))
         width = float(values[0])
         if not math.isfinite(width) or width < 0:
             raise RuntimeError("controller returned invalid gripper width")
@@ -410,6 +411,8 @@ class RobotBackend:
             grip_ns = getattr(self.controller, "grip_ns", now)
             if not 0 <= now-grip_ns <= float(self.cfg["max_age_s"])*1e9:
                 raise SafetyError("gripper feedback stale")
+            if self.mode == "read-only":
+                result.update(getattr(self.controller, "grip_timing", {}), state_ready_ns=now)
             result.update(arm_ns=arm_ns, grip_ns=grip_ns, run_id="", queue_version=0,
                           progress_ns=getattr(self.controller, "progress_ns", 0) or arm_ns,
                           accepted_steps=0, executed_ns=0, progress_valid=True)

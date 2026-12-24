@@ -212,7 +212,7 @@ def run_realtime(robot, cameras, task, observation, manager, url, log, *, timeou
     control = RealtimeClient(robot,task["task_id"])
     http = build_opener(ProxyHandler({}))
     with Streams(cameras,control,robot.clock_mapping(),config("camera")["serial_numbers"],
-                 task["calib_id"]) as streams:
+                 task["calib_id"], low_latency=True) as streams:
         deadline = time.monotonic()+timeout_s
         while not streams.failure:
             if time.monotonic() >= deadline:

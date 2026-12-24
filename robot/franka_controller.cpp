@@ -273,12 +273,16 @@ int main(int argc, char** argv) try {
         double width = 0.;
         bool grasped = false;
         long long sample_ns = 0;
+        long long gap_ns = 0;
+        long long read_ns = 0;
+        long long sequence = 0;
         std::string error;
         std::thread worker;
         ~JawReader() { done = true; if (worker.joinable()) worker.join(); }
     } jaw;
     auto read_jaw = [&] {
         std::lock_guard<std::mutex> serial(jaw.reader);
+        const auto begin = std::chrono::steady_clock::now().time_since_epoch();
         auto g = gripper->readOnce();
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
         std::lock_guard<std::mutex> guard(jaw.lock);
@@ -288,7 +292,11 @@ int main(int argc, char** argv) try {
             closed_loop_state.stop_requested = true;
             jaw.error = "grasp lost";
         }
-        jaw.sample_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+        jaw.read_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now-begin).count();
+        jaw.gap_ns = jaw.sample_ns ? ns-jaw.sample_ns : 0;
+        jaw.sample_ns = ns;
+        ++jaw.sequence;
         return g;
     };
     if (gripper) {
@@ -425,6 +433,7 @@ int main(int argc, char** argv) try {
             continue;
         }
         if (line == "gripper-feedback") {
+            long long seq = 0, gap = 0, read = 0;
             auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
 #ifdef WITH_FRANKA
@@ -435,12 +444,16 @@ int main(int argc, char** argv) try {
                     continue;
                 }
                 ns = jaw.sample_ns;
+                seq = jaw.sequence;
+                gap = jaw.gap_ns;
+                read = jaw.read_ns;
                 gripper_width = jaw.width;
                 gripper_is_grasped = jaw.grasped;
             }
 #endif
             std::cout << std::setprecision(17) << gripper_width << ' '
-                      << gripper_is_grasped << ' ' << ns << std::endl;
+                      << gripper_is_grasped << ' ' << ns << ' ' << seq
+                      << ' ' << gap << ' ' << read << std::endl;
             ready = true;
             continue;
         }

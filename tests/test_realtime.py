@@ -389,3 +389,127 @@ class RTXTransport(unittest.TestCase):
                        images=frame,image_history=[frame if i else None,frame],camera_order=CAMERAS)
             self.assertEqual(client.predict_async(obs,c).result(3).seed,42)
         self.assertEqual(policy.resets,1)
+
+
+class ReadOnlyProbe(unittest.TestCase):
+    def test_expired_grip_included_in_diagnostics_only(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from jetson.buffers import StateBuffer, Feedback
+        from jetson.check_sync import probe
+        from realtime import CAMERAS
+        states = StateBuffer()
+        t = 500_000_000
+        state = dict(progress_valid=True, arm_ns=t-1, grip_ns=t-120_000_000,
+                     q=[0]*7, q_d=[0]*7, dq=[0]*7, q_command=[0]*7, O_T_EE=[0]*16,
+                     gripper_width_m=.08, gripper_is_grasped=False, state_id="a",
+                     run_id="r", executed_ns=0, accepted_steps=0, queue_version=1,
+                     collision=False, stop_requested=False)
+        states.push(Feedback.from_state(state, t))
+        with self.assertRaises(TimeoutError):
+            states.at(t)
+        stamp = Mapping(0,1,0).stamp(t-101_000_000,"cam",t)
+        images = {k:[SimpleNamespace(stamp=stamp)] for k in CAMERAS}
+        stream = SimpleNamespace(states=states, now=lambda:t, index=1,
+                                 images=SimpleNamespace(read=lambda *_:(images,{})),
+                                 stop=SimpleNamespace(wait=lambda _:False))
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit):
+            probe(stream,1)
+        for token in ("grip_stale=1", "arm_stale=0", "valid=0/1", "image_over_100ms=1",
+                      "grip_age_ms  n=1 p50=120.0"):
+            self.assertIn(token,output.getvalue())
+
+    def test_controller_timing_and_repeated_reads(self):
+        from robot.robot_server import ControllerBridge
+        from jetson.check_sync import ProbeStreams
+        bridge = object.__new__(ControllerBridge)
+        bridge._request = lambda _: "0.08 0 200 7 100 99"
+        self.assertEqual(bridge.gripper_state(), (.04, False))
+        probe = ProbeStreams(None, None, Mapping(0, 1, 0), {}, "test")
+        state = dict(bridge.grip_timing, grip_ns=bridge.grip_ns, state_ready_ns=220)
+        probe.record_state(state, 223)
+        probe.record_state(state, 226)
+        self.assertEqual(probe.timings["grip_cache"], [20, 20])
+        self.assertEqual(probe.timings["response_delivery"], [3, 6])
+        self.assertEqual(probe.timings["panda_grip_gap"], [100])
+        self.assertEqual(probe.timings["panda_grip_read"], [99])
+        probe.record_state(dict(state, grip_seq=9), 230)
+        self.assertEqual(probe.skipped, 1)
+        bridge._request = lambda _: "0.08 0 201"
+        bridge.gripper_state()
+        self.assertEqual(bridge.grip_timing, {})
+
+    def test_adaptive_read_does_not_refresh_stale_measurement(self):
+        from types import SimpleNamespace
+        from jetson.check_sync import ProbeStreams
+        state = dict(progress_valid=True, arm_ns=199_000_000, grip_ns=95_000_000,
+                     q=[0]*7, q_d=[0]*7, dq=[0]*7, q_command=[0]*7, O_T_EE=[0]*16,
+                     gripper_width_m=.08, gripper_is_grasped=False, state_id="a",
+                     run_id="r", executed_ns=0, accepted_steps=0, queue_version=1,
+                     collision=False, stop_requested=False)
+        robot = SimpleNamespace(state=lambda:state.copy())
+        stream = ProbeStreams(None,robot,Mapping(0,1,0),{},"test",lambda:200_000_000,
+                              low_latency=True)
+        self.assertEqual(stream.feedback(), .005)
+        with self.assertRaises(TimeoutError):
+            stream.states.at(stream.now())
+        state["grip_ns"] = 195_000_000
+        self.assertIsNone(stream.feedback())
+        self.assertEqual(stream.states.at(stream.now()).grip.t_sample,195_000_000)
+
+    def test_atomic_grab_availability(self):
+        from jetson.buffers import ImageBuffer
+        import numpy as np
+        b = ImageBuffer(2)
+        rgb = np.zeros((720,1280,3), np.uint8)
+        m = Mapping(0,1,0)
+        def frame(k, i):
+            return k,1,i,"cal",m.stamp(i,k,10),rgb
+        b.publish([frame("front",1),frame("wrist",1)],lambda:15)
+        with self.assertRaises(ValueError):
+            b.publish([frame("front",2),frame("wrist",1)],lambda:20)
+        frames,_ = b.read(0,20)
+        self.assertEqual(len(frames["front"]),1)
+        self.assertEqual(frames["front"][0].stamp.t_available,15)
+
+    def test_expiry_gap_includes_delivery_and_ignores_duplicate(self):
+        from jetson.check_sync import ProbeStreams
+        stream = ProbeStreams(None, None, Mapping(0, 1, 0), {}, "test")
+        for sample, received in [(1, 2), (1, 102), (101, 107), (151, 155), (251, 251)]:
+            stream.record_state(dict(grip_ns=sample*1_000_000), received*1_000_000)
+        stream.record_state(dict(grip_ns=300_000_000), 420_000_000)
+        stream.record_state(dict(grip_ns=421_000_000), 425_000_000)
+        self.assertEqual(stream.timings["grip_unavailable"], [6_000_000, 74_000_000])
+
+    def test_rtx_probe_resamples_and_preserves_history(self):
+        from types import SimpleNamespace
+        from threading import Event
+        from jetson.rdt_async import AsyncRDT
+        from jetson.rtx_probe import benchmark
+        from realtime import CAMERAS
+        now = [500_000_000]
+        history = []
+        def inspect(t):
+            if t == 500_000_000:
+                now[0] += 5_000_000
+                return None, ("grip_stale",)
+            return SimpleNamespace(fault="", state_id=str(t), q=[0]*7, gripper_position_m=.04), ()
+        def read(start, end):
+            frame = SimpleNamespace(stamp=Mapping(0,1,0).stamp(end,"cam",end),
+                                    frame_id=end, rgb=str(end))
+            return {k:[frame] for k in CAMERAS}, {}
+        def predict(obs):
+            history.append(obs["image_history"][0])
+            self.assertEqual(obs["state_id"],str(now[0]))
+            now[0] += 4*STEP
+            return reply(obs)
+        stream = SimpleNamespace(stop=Event(),now=lambda:now[0],
+                                 states=SimpleNamespace(inspect_at=inspect),
+                                 images=SimpleNamespace(read=read),
+                                 cameras=SimpleNamespace(encode_frames=lambda group:group))
+        model = AsyncRDT(predict)
+        self.addCleanup(model.close)
+        benchmark(stream, model, "test", 2)
+        self.assertEqual(history,[None,dict.fromkeys(CAMERAS,"655000000")])

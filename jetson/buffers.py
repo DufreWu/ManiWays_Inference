@@ -5,7 +5,7 @@ import threading
 import time
 import uuid
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import numpy as np
 from realtime import CAMERAS, Mapping, Stamp, vector, integer
 from common import VIEWS, joints
@@ -228,17 +228,34 @@ class ImageBuffer:
         self.lock = threading.Lock()
         self.frames = {k: deque(maxlen=capacity) for k in CAMERAS}
 
-    def push(self, camera, serial, frame_id, calib_id, stamp, rgb):
+    @staticmethod
+    def _frame(camera, serial, frame_id, calib_id, stamp, rgb):
         if rgb.dtype != np.uint8 or rgb.shape != (720, 1280, 3):
             raise ValueError("expected rectified 1280x720 RGB uint8")
         # A bytes owner also prevents consumers from re-enabling WRITEABLE.
         pixels = np.frombuffer(rgb.tobytes(), dtype=np.uint8).reshape(rgb.shape)
-        item = Frame(camera, serial, frame_id, calib_id, stamp, pixels)
+        return Frame(camera, serial, frame_id, calib_id, stamp, pixels)
+
+    def push(self, camera, serial, frame_id, calib_id, stamp, rgb):
+        self.publish([(camera, serial, frame_id, calib_id, stamp, rgb)])
+
+    def publish(self, batch, clock=None):
+        # Copy outside the lock. A reader must never see a partially published grab.
+        items = [self._frame(*args) for args in batch]
+        if len({item.camera for item in items}) != len(items):
+            raise ValueError("duplicate camera")
         with self.lock:
-            queue = self.frames[camera]
-            if queue and (frame_id <= queue[-1].frame_id or stamp.t_sample <= queue[-1].stamp.t_sample):
-                raise ValueError("out of order frame")
-            queue.append(item)
+            for item in items:
+                queue = self.frames[item.camera]
+                if queue and (item.frame_id <= queue[-1].frame_id
+                              or item.stamp.t_sample <= queue[-1].stamp.t_sample):
+                    raise ValueError("out of order frame")
+            if clock:
+                available = clock()
+                items = [replace(item, stamp=replace(item.stamp, t_available=available))
+                         for item in items]
+            for item in items:
+                self.frames[item.camera].append(item)
 
     def read(self, t0, t1):
         with self.lock:
@@ -318,21 +335,34 @@ class StateBuffer:
         with self.lock:
             return tuple(s for s in self.samples if t0 <= s.arm.t_sample <= t1)
 
-    def at(self, t_obs):
+    def inspect_at(self, t_obs):
+        """Diagnostics only. May include stale measurements. Control must use at()."""
         with self.lock:
             item = next((s for s in reversed(self.samples) if all(
                 max(t.t_available, t.t_sample) <= t_obs for t in (s.arm, s.grip))), None)
         if item is None:
+            return None, ("no_causal",)
+        issues = []
+        for name, stamp in (("arm", item.arm), ("grip", item.grip)):
+            if t_obs-stamp.t_sample > self.max_age_ns:
+                issues.append(name+"_stale")
+            if stamp.error_ns > 5_000_000:
+                issues.append(name+"_uncertain")
+        return item, tuple(issues)
+
+    def at(self, t_obs):
+        item, issues = self.inspect_at(t_obs)
+        if item is None:
             raise LookupError("no causal feedback")
-        for t in (item.arm, item.grip):
-            if t_obs-t.t_sample > self.max_age_ns or t.error_ns > 5_000_000:
-                raise TimeoutError(f"stale or uncertain {t.source}")
+        if issues:
+            raise TimeoutError("stale or uncertain feedback " + ", ".join(issues))
         return item
 
 
 class Streams:
     """Independent producers; no inference, matching or scene logic here."""
-    def __init__(self, cameras, robot, mapping, serials, calib_id, clock=time.monotonic_ns):
+    def __init__(self, cameras, robot, mapping, serials, calib_id, clock=time.monotonic_ns, *, low_latency=False):
+        self.low_latency = low_latency
         self.images, self.states = ImageBuffer(), StateBuffer()
         self.cameras, self.robot = cameras, robot
         self.mapping, self.serials, self.calib_id = mapping, serials, calib_id
@@ -349,30 +379,42 @@ class Streams:
     def capture(self):
         pixels = self.cameras.capture_rgb()
         available = self.now()
-        self.index += 1
         drift = abs(self.clock()-time.time_ns()-self.epoch_offset)
         camera_clock = Mapping(self.epoch_offset+self.mapping.offset_ns, self.mapping.version,
                                self.mapping.error_ns+drift)
         if camera_clock.error_ns > 5_000_000:
             raise ValueError("camera clock uncertainty")
+        if set(pixels) != set(CAMERAS):
+            raise ValueError("incomplete camera grab")
+        batch = []
         for name, rgb in pixels.items():
             meta = self.cameras.last_capture_metadata[name]
             if meta["serial_number"] != self.serials[name]:
                 raise ValueError("unexpected camera serial")
             stamp = camera_clock.stamp(meta["timestamp_ns"], name, available)
-            self.images.push(name, self.serials[name], self.index, self.calib_id, stamp, rgb)
+            batch.append((name, self.serials[name], self.index+1, self.calib_id, stamp, rgb))
+        self.images.publish(batch, self.now)
+        self.index += 1
+        if self.low_latency and getattr(self.cameras, "streams", None):
+            return 0.  # Live grab() already paces capture.
 
     def feedback(self):
         state = self.robot.state()
-        state.update(clock_error_ns=self.mapping.error_ns,mapping_version=self.mapping.version)
-        self.states.push(Feedback.from_state(state, self.now()))
+        return self.push_feedback(state, self.now())
+
+    def push_feedback(self, state, received):
+        state.update(clock_error_ns=self.mapping.error_ns, mapping_version=self.mapping.version)
+        self.states.push(Feedback.from_state(state, received))
+        if self.low_latency and received-state["grip_ns"] >= 75_000_000:
+            return .005
 
     def _run(self, read, period):
         try:
             while not self.stop.is_set():
                 start = self.clock()
-                read()
-                self.stop.wait(max(0, period - (self.clock()-start)/1e9))
+                override = read()
+                interval = period if override is None else override
+                self.stop.wait(max(0, interval - (self.clock()-start)/1e9))
         except Exception as exc:
             self.failure = exc
             self.stop.set()
