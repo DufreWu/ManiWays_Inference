@@ -47,3 +47,8 @@ state_poll_s: 0.02
 fit_max_error_rad: 0.0
 # Site-specific modified DH rows, bounding spheres and validated stop margins.
 collision_scene: null
+
+# Realtime integration budgets. Site measurements required before hardware use.
+continuation_reserve_ns: 50000000
+commit_timeout_ns: 100000000
+grip_timeout_ns: 3000000000

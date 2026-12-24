@@ -60,6 +60,18 @@ int main() {
     catch (const std::runtime_error&) { closed = true; }
     assert(closed);
 
+    TrajectoryQueue barrier;
+    barrier.append({segment, segment}, start);
+    assert(barrier.advance_or_close());
+    try { barrier.tail_event(-1, 1); assert(false); } catch (const std::runtime_error&) {}
+    barrier.tail_event(-1, 0);
+    try { barrier.tail_event(-1, 0); assert(false); } catch (const std::runtime_error&) {}
+    assert(barrier.advance_or_close()->gripper_event == -1);
+    assert(!barrier.advance_or_close());
+    barrier.clear(true);
+    try { barrier.append({segment}, start, 1e-9, 1); assert(false); } catch (const std::runtime_error&) {}
+    assert(!barrier.has_tail());
+
     TrajectoryQueue halted;
     halted.append({segment, segment, segment}, start);
     assert(halted.advance_or_close());

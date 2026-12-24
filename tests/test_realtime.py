@@ -1,0 +1,391 @@
+import json
+import unittest
+from dataclasses import FrozenInstanceError, replace
+from realtime import (Boundary, Context, Grip, HandoffPlan, Mapping, STEP, wire, unpack)
+
+
+class Contract(unittest.TestCase):
+    def test_roundtrip(self):
+        c = Context("task", "run", "req", 120, "1", 1, 2, STEP*26, 32)
+        plan = HandoffPlan(c, "w", 300, 240, Boundary([0]*7), (), 7, (), (Grip("id",7,"close"),))
+        self.assertEqual(unpack(json.loads(json.dumps(wire(plan)))), plan)
+        with self.assertRaises(FrozenInstanceError):
+            c.phase_version = 3
+        with self.assertRaises(ValueError):
+            replace(c, t_obs=0.1)
+        with self.assertRaises(ValueError):
+            replace(c, executed_ns=STEP*33)
+
+    def test_mapping(self):
+        stamp = Mapping.from_ping(100, 210, 120, 4).stamp(130, "camera", 250)
+        self.assertEqual((stamp.raw_ns,stamp.t_sample,stamp.error_ns), (130,230,10))
+
+
+class BufferTests(unittest.TestCase):
+    def test_retained_pixels_and_gaps(self):
+        import numpy as np
+        from jetson.buffers import ImageBuffer
+        b = ImageBuffer(2)
+        rgb = np.zeros((720,1280,3), np.uint8)
+        m = Mapping(0,1,1)
+        b.push("front", 1, 1, "cal", m.stamp(10,"cam",11), rgb)
+        rgb[:] = 1
+        b.push("front", 1, 3, "cal", m.stamp(15,"cam",16), rgb)
+        frames, gaps = b.read(0,20)
+        self.assertEqual(gaps["front"], ((1,3),))
+        self.assertIn("left", gaps)
+        self.assertFalse(frames["front"][0].rgb.any())
+        with self.assertRaises(ValueError):
+            frames["front"][0].rgb.setflags(write=True)
+
+    def test_causal_feedback(self):
+        from jetson.buffers import StateBuffer, Feedback
+        b = StateBuffer(max_age_ns=10)
+        state = dict(progress_valid=True, arm_ns=10, grip_ns=8, q=[1]*7, q_d=[2]*7, dq=[0]*7,
+                     q_command=[3]*7, O_T_EE=[0]*16, gripper_width_m=.08, gripper_is_grasped=False,
+                     state_id="a", run_id="r", executed_ns=0, accepted_steps=0, queue_version=1,
+                     collision=False, stop_requested=False)
+        b.push(Feedback.from_state(state, 11))
+        b.push(Feedback.from_state(dict(state, arm_ns=15,state_id="b"), 18))
+        self.assertEqual(b.at(16).state_id, "a")
+        self.assertEqual(b.at(18).gripper_position_m, .04)
+        self.assertEqual([getattr(b.at(16), k)[0] for k in ("q","q_d","q_command")], [1,2,3])
+        with self.assertRaises(TimeoutError):
+            b.at(19)
+        with self.assertRaises(ValueError):
+            Feedback.from_state(dict(state, progress_valid=False), 15)
+
+
+def reply(obs):
+    return dict(id=obs["id"], task_id=obs["task_id"], context=obs["context"], protocol=1,
+                camera_order=obs["camera_order"], model_mode="pickcube", horizon=64,
+                type="joint_delta_rad_plus_gripper", action_semantics="joint_delta_rad_plus_gripper",
+                action_interval_s=.05, joint_order=["J%d"%i for i in range(1,8)],
+                units=["rad"]*7+["normalized"], style_z=[.1]*16, style={"source":"prior","seed":1},
+                actions=[[x]+[0]*6+[-.5] for x in [.01,.02,.01]+[0]*61])
+
+
+class Policy(unittest.TestCase):
+    def test_async_three_requests(self):
+        from realtime import CAMERAS
+        from jetson.rdt_async import AsyncRDT
+        model = AsyncRDT(reply)
+        self.addCleanup(model.close)
+        images = dict.fromkeys(CAMERAS, "pixels")
+        for i in range(3):
+            ctx = Context("t", str(i), str(i), 100, "s", 1, i, 0, 0)
+            obs = dict(images=images, image_history=[images if i else None, images],
+                       state_id="s", camera_order=CAMERAS, q=[.4]*7)
+            block = model.predict_async(obs, ctx).result(1)
+            self.assertEqual(len(block.q_abs),64)
+            self.assertAlmostEqual(block.q_abs[2][0],.44)
+            self.assertEqual(block.grip_intent[2],-.5)
+        with self.assertRaises(ValueError):
+            model.predict_async(obs,ctx)
+        for override in ({"context":{}},{"style_z":[0]*16},{"units":"deg"}):
+            model.infer = lambda x: {**reply(x), **override}
+            with self.assertRaises(ValueError):
+                model.predict_async(obs,replace(ctx,request_id=str(override))).result(1)
+
+
+class Timing(unittest.TestCase):
+    def test_select(self):
+        from realtime import selection
+        c = Context("t","r","i",0,"s",0,1,26*STEP,32)
+        self.assertEqual(selection(c,(),64,32), (7,32,()))
+        close = Grip("g",7,"close")
+        self.assertEqual(selection(c,(close,),64,32), (7,0,(close,)))
+        with self.assertRaises(ValueError):
+            selection(c,(replace(close,row=6),),64,32)
+        with self.assertRaises(ValueError):
+            selection(replace(c,executed_ns=26*STEP+1),(),64,32)
+
+
+from common import ROOT, config
+from realtime import GuardResult, Segment, TaskDecision
+from robot.action_buffer import ActionBuffer
+from robot.robot_server import RobotBackend
+
+
+@unittest.skipUnless((ROOT/"build/franka_controller").exists(), "build simulator first")
+class Control(unittest.TestCase):
+    def setUp(self):
+        self.t = 10*STEP
+        self.b = RobotBackend("mock",dict(config("robot"),_simulator_time_scale=10000),
+                              executable=ROOT/"build/franka_controller",robot_ip="-")
+        self.addCleanup(self.b.close)
+        self.a = ActionBuffer(self.b,self,"task",lambda row: None,lambda: self.t)
+        self.d = TaskDecision("approach",1,True,("close",))
+        self.run_id,v = self.a.begin_run("task","",self.d)
+        self.a.read()
+        s = self.a.snapshot_at(self.t)
+        c = Context("task",self.run_id,"req",self.t,s.state_id,v,1,0,0)
+        self.plan = HandoffPlan(c,"w",0,s.deadline_ns,s.boundary,(),1,(s.boundary.q,)*3,())
+
+    def prepare(self, plan, *args):
+        return GuardResult("ACCEPT",curve=tuple(Segment(Boundary(q)) for q in plan.targets))
+
+    def test_once_and_expiry(self):
+        token = self.a.prepare(self.plan)
+        args = token.candidate_id,1,"w"
+        with self.assertRaises(ValueError):
+            self.a.commit(args[0],0,"w")
+        self.assertEqual(self.a.commit(*args),self.a.lookup("w"))
+        with self.assertRaises(ValueError):
+            self.a.commit(*args)
+        for i in range(3):
+            self.b.next_queued_segment()
+            self.t += STEP
+            self.a.read()
+        self.assertEqual(self.a.snapshot_at(self.t).state,"completed")
+        self.assertEqual(self.a.snapshot_at(self.t-STEP).executed_ns,2*STEP)
+        self.assertEqual([r.kind for r in self.a.poll_events()].count("COMPLETED"),1)
+        with self.assertRaises(ValueError):
+            self.a.begin_run("task",self.run_id,self.d)
+
+    def test_deadline(self):
+        token = self.a.prepare(self.plan)
+        self.t = token.expires_ns
+        with self.assertRaises(ValueError):
+            self.a.commit(token.candidate_id,1,"w")
+        self.assertFalse(self.b._queue_window_ids)
+
+    def test_revocation(self):
+        token = self.a.prepare(self.plan)
+        self.a.permit(self.run_id,TaskDecision("wait",2,False))
+        with self.assertRaises(ValueError):
+            self.a.commit(token.candidate_id,1,"w")
+        self.assertTrue(self.a.request_stop("manual")["stop_confirmed"])
+        with self.assertRaises(ValueError):
+            self.a.begin_run("task",self.run_id,self.d)
+
+    def test_stop_overtakes_guard(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        entered, release = Event(), Event()
+        old = self.prepare
+        def block(*args):
+            entered.set()
+            release.wait(2)
+            return old(*args)
+        self.prepare = block
+        with ThreadPoolExecutor(1) as pool:
+            f = pool.submit(self.a.prepare,self.plan)
+            self.assertTrue(entered.wait(1))
+            self.a.request_stop("abort")
+            self.assertFalse(f.done())
+            release.set()
+            with self.assertRaises(ValueError):
+                f.result()
+        self.assertFalse(self.b._queue_window_ids)
+
+    def test_http(self):
+        import threading
+        from robot.robot_server import create_server
+        from jetson.robot_client import RobotClient, RealtimeClient, RobotClientError
+        server = create_server("127.0.0.1",0,self.b)
+        worker = threading.Thread(target=server.serve_forever,daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        robot = RobotClient(*server.server_address)
+        client = RealtimeClient(robot,"task")
+        self.assertEqual(client.read()["run_id"],self.run_id)
+        token = client.prepare(self.plan)
+        receipt = client.commit(token.candidate_id,1,"w")
+        self.assertEqual(client.lookup("w"),receipt)
+        with self.assertRaises(RobotClientError):
+            robot.queue_chunk([], .05, [0]*7)
+        with self.assertRaises(RobotClientError):
+            RealtimeClient(robot,"foreign").read()
+        self.assertTrue(client.request_stop("test")["stop_confirmed"])
+
+
+@unittest.skipUnless((ROOT/"build/franka_controller").exists(), "build simulator first")
+class Integration(unittest.TestCase):
+    def setup_sim(self, close=False):
+        from jetson.mock_realtime import Simulation
+        self.rows = []
+        self.sim = Simulation(close,self.rows.append)
+        self.addCleanup(self.sim.close)
+        return self.sim,self.sim.scheduler
+
+    def records(self, name):
+        return [r for r in self.rows if r["stage"]==name]
+
+    def test_normal(self):
+        from jetson.realtime_log import metrics
+        sim,runner = self.setup_sim()
+        self.assertEqual(sim.run()["stop"],"CONFIRMED")
+        block = self.records("prediction")[1]["block"]
+        plan = self.records("plan")[1]["plan"]
+        self.assertEqual(plan.targets,block.q_abs[6:38])
+        self.assertEqual(plan.context.executed_ns,26*STEP)
+        self.assertEqual(len(plan.prefix),6)
+        self.assertEqual(self.records("observation")[1]["frames"],[[125]*3,[126]*3])
+        self.assertEqual(sim.control.curve[32:],self.records("approved")[1]["approved"].curve)
+        self.assertAlmostEqual(sim.backend.q[0],block.q_abs[6][0])
+        self.assertEqual(metrics(wire(self.rows))["ms"]["accept"]["n"],2)
+
+    def test_grasp_then_new_run(self):
+        sim,runner = self.setup_sim(True)
+        self.assertEqual(sim.run()["outcome"],"UNVERIFIED")
+        p = self.records("plan")
+        self.assertEqual(p[1]["plan"].targets,())
+        self.assertEqual([r["decision"].phase for r in self.records("decision")],
+                         ["approach","wait","carry"])
+        self.assertNotEqual(p[1]["run_id"],p[2]["run_id"])
+        self.assertEqual(len(self.records("observation")[2]["frames"]),2)
+        self.assertEqual(len({r["block"].z_id for r in self.records("prediction")}),1)
+        events = [r["receipt"] for r in self.records("receipt") if r["receipt"].kind=="GRIP"]
+        self.assertEqual(len(events),1)
+        self.assertEqual(events[0].executed_ns,32*STEP)
+
+    def test_missing_ack(self):
+        sim,runner = self.setup_sim()
+        commit = sim.control.commit
+        def drop(*args):
+            commit(*args)
+            raise TimeoutError("lost ack")
+        sim.control.commit = drop
+        sim.until(lambda: runner.version==2)
+        self.assertEqual(len(self.records("commit_uncertain")),1)
+        self.assertEqual(len(sim.control.curve),32)
+        self.assertEqual(sim.backend.closed_loop_status()["accepted_windows"],1)
+
+    def test_late_and_stalled(self):
+        import threading
+        sim,runner = self.setup_sim()
+        sim.until(lambda: runner.version==2)
+        release = threading.Event()
+        runner.model.infer = lambda obs: (release.wait(2),sim.modules.infer(obs))[1]
+        self.addCleanup(release.set)
+        sim.advance(26)
+        sim.until(lambda: runner.stage=="infer")
+        sim.advance(5)
+        sim.until(lambda:runner.result)
+        release.set()
+        self.assertIn("deadline",runner.result["reason"])
+        self.assertEqual(len(sim.control.committed),1)
+        self.assertEqual(sim.images.read(0,sim.t)[0]["front"][-1].frame_id,131)
+
+    def test_phase_changed(self):
+        sim,runner = self.setup_sim()
+        sim.until(lambda: runner.stage=="infer")
+        sim.modules.decision = TaskDecision("wait",2,False)
+        sim.until(lambda: runner.result)
+        self.assertFalse(sim.control.committed)
+        self.assertIn("phase",runner.result["reason"])
+
+    def test_guard_rejection(self):
+        sim,runner = self.setup_sim()
+        sim.modules.prepare = lambda *a: GuardResult("REJECT","collision")
+        sim.until(lambda: runner.result)
+        self.assertIn("collision",runner.result["reason"])
+        self.assertFalse(sim.control.committed)
+
+    def test_stop_unknown(self):
+        sim,runner = self.setup_sim()
+        sim.control.request_stop = lambda reason: (_ for _ in ()).throw(ConnectionError())
+        runner.abort.set()
+        sim.until(lambda: runner.result)
+        self.assertEqual(runner.result["stop"],"UNKNOWN")
+
+    def test_full_queue(self):
+        sim,runner = self.setup_sim()
+        sim.until(lambda: runner.version==2)
+        sim.advance(26)
+        sim.until(lambda: runner.version==3)
+        self.assertEqual(sim.control.snapshot_at(sim.t).free,0)
+        for _ in range(5):
+            sim.tick()
+        self.assertEqual(sim.modules.calls,2)
+
+    def test_loss_before_resume(self):
+        sim,runner = self.setup_sim(True)
+        sim.until(lambda: runner.version==2)
+        sim.advance(26)
+        sim.until(lambda: runner.version==3)
+        sim.advance(6)
+        sim.until(lambda: runner.version==4)
+        sim.backend.controller.gripper_state = lambda: (.04,False)
+        sim.until(lambda: runner.result)
+        self.assertIn("grasp lost",runner.result["reason"])
+        self.assertEqual(len(sim.control.committed),2)
+
+    def test_abort_during_commit(self):
+        from threading import Event
+        sim,runner = self.setup_sim()
+        entered,release = Event(),Event()
+        self.addCleanup(release.set)
+        commit = sim.control.commit
+        def delayed(*args):
+            entered.set()
+            release.wait(1)
+            return commit(*args)
+        sim.control.commit = delayed
+        sim.until(entered.is_set)
+        pending = runner.pending
+        runner.abort.set()
+        sim.until(lambda: runner.result)
+        release.set()
+        with self.assertRaises((ValueError,RuntimeError)):
+            pending.result(1)
+        self.assertFalse(sim.control.committed)
+
+    def test_gripper_timeout(self):
+        sim,runner = self.setup_sim(True)
+        sim.until(lambda: runner.version==2)
+        sim.advance(26)
+        sim.until(lambda: runner.version==3)
+        sim.t = runner.grip_deadline
+        sim.until(lambda: runner.result)
+        self.assertIn("gripper timeout",runner.result["reason"])
+        self.assertEqual(sim.modules.calls,2)
+
+
+class RTXTransport(unittest.TestCase):
+    def test_realtime_history_through_http(self):
+        import base64
+        import cv2
+        import numpy as np
+        import threading
+        from http.server import HTTPServer
+        from urllib.request import build_opener, ProxyHandler
+        from unittest.mock import patch
+        from server.inference_server import Handler
+        from server.vla_model import PickCubeModel
+        from jetson.vla_client import infer
+        from jetson.rdt_async import AsyncRDT
+        from realtime import CAMERAS
+
+        class Policy:
+            manifest = {"instruction":"test"}
+            resets = 0
+
+            def reset(self, seed, **kwargs):
+                self.resets += 1
+                self.style_state = dict(z=[.2]*16,source="prior",prior_sampling=dict(seed=42))
+
+            def predict(self,qpos,previous,current):
+                return np.column_stack((np.tile(qpos[:7],(64,1)),np.zeros(64)))
+
+        policy = Policy()
+        with patch.object(PickCubeModel,"_load_policy",return_value=policy):
+            model = PickCubeModel(dict(source_path="/unused",checkpoint_path="/unused"))
+        server = HTTPServer(("127.0.0.1",0),Handler)
+        server.model = model
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/infer"
+        client = AsyncRDT(lambda obs: infer(build_opener(ProxyHandler({})),url,obs,2))
+        self.addCleanup(client.close)
+        image = base64.b64encode(cv2.imencode(".png",np.zeros((384,384,3),np.uint8))[1]).decode()
+        frame = dict.fromkeys(CAMERAS,image)
+        for i in range(3):
+            c = Context("t",str(i),str(i),1,"s",1,1,0,0)
+            obs = dict(q=[0]*7,gripper_position_m=.04,state_id="s",instruction="test",
+                       images=frame,image_history=[frame if i else None,frame],camera_order=CAMERAS)
+            self.assertEqual(client.predict_async(obs,c).result(3).seed,42)
+        self.assertEqual(policy.resets,1)

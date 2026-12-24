@@ -193,6 +193,40 @@ class TaskSession:
         )
 
 
+def run_realtime(robot, cameras, task, observation, manager, url, log, *, timeout_s=2.):
+    """Integration entry for A. Panda must already own the same task and guard."""
+    import time
+    from .buffers import Streams
+    from .rdt_async import AsyncRDT
+    from .robot_client import RealtimeClient
+    status = robot.status()
+    if status["realtime_task_id"] != task["task_id"]:
+        raise ValueError("Panda task mismatch")
+    live = status["mode"] == "hardware"
+    if live:
+        if not (status["closed_loop_ready"] and status["motion_enabled"]
+                and all(getattr(m,"hardware_ready",False) for m in (manager,observation))):
+            raise ValueError("live modules or permissions unavailable")
+        if input("PHYSICAL MOTION. Type EXECUTE to start a fresh task: ").strip() != "EXECUTE":
+            return
+    control = RealtimeClient(robot,task["task_id"])
+    http = build_opener(ProxyHandler({}))
+    with Streams(cameras,control,robot.clock_mapping(),config("camera")["serial_numbers"],
+                 task["calib_id"]) as streams:
+        deadline = time.monotonic()+timeout_s
+        while not streams.failure:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("stream startup")
+            if streams.states.read(0,streams.now()) and all(streams.images.read(0,streams.now())[0].values()):
+                break
+            time.sleep(.005)
+        if streams.failure:
+            raise streams.failure
+        model = AsyncRDT(lambda obs: infer(http,url,obs,timeout_s))
+        return HardwareClosedLoopRunner.from_modules(streams,control,model,observation,manager,
+                dict(task,live=live),config("robot"),log).run()
+
+
 def run_closed_loop(args, status, robot, robot_client, new_task, window_steps):
     effective_steps = window_steps or int(robot["closed_loop_execution_window_steps"])
     tolerance = float(robot["expected_state_tolerance_rad"])

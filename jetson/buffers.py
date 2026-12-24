@@ -5,6 +5,9 @@ import threading
 import time
 import uuid
 
+from dataclasses import dataclass
+import numpy as np
+from realtime import CAMERAS, Mapping, Stamp, vector, integer
 from common import VIEWS, joints
 from .observation_manager import require_live_cameras
 
@@ -205,3 +208,183 @@ class ObservationProcessor:
                    q=state["q"], robot_state_id=state["state_id"],
                    gripper_position_m=state["gripper_position_m"])
         return stamp, obs, state.get("closed_loop")
+
+
+# B publishes raw history. Frame pairing, pose interpolation and rendering belong to A.
+
+
+@dataclass(frozen=True)
+class Frame:
+    camera: str
+    serial: int
+    frame_id: int
+    calib_id: str
+    stamp: Stamp
+    rgb: np.ndarray
+
+
+class ImageBuffer:
+    def __init__(self, capacity=24):
+        self.lock = threading.Lock()
+        self.frames = {k: deque(maxlen=capacity) for k in CAMERAS}
+
+    def push(self, camera, serial, frame_id, calib_id, stamp, rgb):
+        if rgb.dtype != np.uint8 or rgb.shape != (720, 1280, 3):
+            raise ValueError("expected rectified 1280x720 RGB uint8")
+        # A bytes owner also prevents consumers from re-enabling WRITEABLE.
+        pixels = np.frombuffer(rgb.tobytes(), dtype=np.uint8).reshape(rgb.shape)
+        item = Frame(camera, serial, frame_id, calib_id, stamp, pixels)
+        with self.lock:
+            queue = self.frames[camera]
+            if queue and (frame_id <= queue[-1].frame_id or stamp.t_sample <= queue[-1].stamp.t_sample):
+                raise ValueError("out of order frame")
+            queue.append(item)
+
+    def read(self, t0, t1):
+        with self.lock:
+            frames = {k: tuple(f for f in q if t0 <= f.stamp.t_sample <= t1)
+                      for k, q in self.frames.items()}
+        gaps = {}
+        for k, group in frames.items():
+            missing = [(a.frame_id, b.frame_id) for a,b in zip(group, group[1:])
+                       if b.frame_id != a.frame_id+1 or b.stamp.t_sample-a.stamp.t_sample > 50_000_000]
+            if not group or missing:
+                gaps[k] = tuple(missing) if group else "no frames in interval"
+        return frames, gaps
+
+
+@dataclass(frozen=True)
+class Feedback:
+    state_id: str
+    arm: Stamp
+    grip: Stamp
+    q: tuple
+    dq: tuple
+    q_d: tuple
+    q_command: tuple
+    O_T_EE: tuple
+    width_m: float
+    is_grasped: bool
+    run_id: str
+    executed_ns: int
+    accepted_steps: int
+    queue_version: int
+    event_id: str = ""
+    result: str = ""
+    fault: str = ""
+    snapshot: object = None
+    receipts: tuple = ()
+
+    @property
+    def gripper_position_m(self):
+        return self.width_m / 2
+
+    @classmethod
+    def from_state(cls, state, available_ns):
+        from realtime import unpack
+        def stamp(key):
+            raw = state[key]
+            return Stamp(raw, "panda:"+key, state.get("mapping_version",1), state.get("clock_error_ns", 0), raw, available_ns)
+        if not state["progress_valid"]:
+            raise ValueError("inconsistent arm/progress snapshot")
+        pose = state["O_T_EE"]
+        if pose is None and state["feedback_source"] == "measured":
+            raise ValueError("missing measured pose")
+        width = state["gripper_width_m"]
+        if not math.isfinite(width) or width < 0 or type(state["gripper_is_grasped"]) is not bool:
+            raise ValueError("invalid gripper measurement")
+        return cls(state["state_id"], stamp("arm_ns"), stamp("grip_ns"),
+                   *(vector(state[k]) for k in ("q","dq","q_d","q_command")),
+                   vector(pose, 16) if pose is not None else (), width, state["gripper_is_grasped"],
+                   state["run_id"], integer(state["executed_ns"], "execution"),
+                   integer(state["accepted_steps"], "accepted"), integer(state["queue_version"], "version"),
+                   state.get("event_id", ""), state.get("result", ""),
+                   "collision" if state["collision"] else "stopped" if state["stop_requested"] else "", unpack(state.get("snapshot")), unpack(state.get("receipts", [])))
+
+
+class StateBuffer:
+    def __init__(self, capacity=128, max_age_ns=100_000_000):
+        self.lock = threading.Lock()
+        self.samples = deque(maxlen=capacity)
+        self.max_age_ns = max_age_ns
+
+    def push(self, item):
+        with self.lock:
+            if self.samples and item.arm.t_sample < self.samples[-1].arm.t_sample:
+                raise ValueError("out of order feedback")
+            self.samples.append(item)
+
+    def read(self, t0, t1):
+        with self.lock:
+            return tuple(s for s in self.samples if t0 <= s.arm.t_sample <= t1)
+
+    def at(self, t_obs):
+        with self.lock:
+            item = next((s for s in reversed(self.samples) if all(
+                max(t.t_available, t.t_sample) <= t_obs for t in (s.arm, s.grip))), None)
+        if item is None:
+            raise LookupError("no causal feedback")
+        for t in (item.arm, item.grip):
+            if t_obs-t.t_sample > self.max_age_ns or t.error_ns > 5_000_000:
+                raise TimeoutError(f"stale or uncertain {t.source}")
+        return item
+
+
+class Streams:
+    """Independent producers; no inference, matching or scene logic here."""
+    def __init__(self, cameras, robot, mapping, serials, calib_id, clock=time.monotonic_ns):
+        self.images, self.states = ImageBuffer(), StateBuffer()
+        self.cameras, self.robot = cameras, robot
+        self.mapping, self.serials, self.calib_id = mapping, serials, calib_id
+        self.clock = clock
+        self.stop = threading.Event()
+        self.threads = []
+        self.failure = None
+        self.index = 0
+        self.epoch_offset = clock() - time.time_ns()
+
+    def now(self):
+        return self.clock()+self.mapping.offset_ns
+
+    def capture(self):
+        pixels = self.cameras.capture_rgb()
+        available = self.now()
+        self.index += 1
+        drift = abs(self.clock()-time.time_ns()-self.epoch_offset)
+        camera_clock = Mapping(self.epoch_offset+self.mapping.offset_ns, self.mapping.version,
+                               self.mapping.error_ns+drift)
+        if camera_clock.error_ns > 5_000_000:
+            raise ValueError("camera clock uncertainty")
+        for name, rgb in pixels.items():
+            meta = self.cameras.last_capture_metadata[name]
+            if meta["serial_number"] != self.serials[name]:
+                raise ValueError("unexpected camera serial")
+            stamp = camera_clock.stamp(meta["timestamp_ns"], name, available)
+            self.images.push(name, self.serials[name], self.index, self.calib_id, stamp, rgb)
+
+    def feedback(self):
+        state = self.robot.state()
+        state.update(clock_error_ns=self.mapping.error_ns,mapping_version=self.mapping.version)
+        self.states.push(Feedback.from_state(state, self.now()))
+
+    def _run(self, read, period):
+        try:
+            while not self.stop.is_set():
+                start = self.clock()
+                read()
+                self.stop.wait(max(0, period - (self.clock()-start)/1e9))
+        except Exception as exc:
+            self.failure = exc
+            self.stop.set()
+
+    def __enter__(self):
+        for args in ((self.capture, 1/30), (self.feedback, .02)):
+            thread = threading.Thread(target=self._run, args=args, daemon=True)
+            thread.start()
+            self.threads.append(thread)
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        for thread in self.threads:
+            thread.join(timeout=2)

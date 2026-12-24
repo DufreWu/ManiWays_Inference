@@ -29,7 +29,7 @@ class RobotClient:
         )
         try:
             with self.http.open(request, timeout=self.timeout_s if timeout is None else timeout) as response:
-                return json.loads(response.read(65536))
+                return json.loads(response.read(1024*1024 if path.startswith("/realtime/") else 65536))
         except HTTPError as exc:
             detail = exc.read(65536).decode(errors="replace")
             raise RobotClientError(f"robot server {path} failed ({exc.code}): {detail}") from exc
@@ -127,3 +127,41 @@ class RobotClient:
 
     def heartbeat(self, task_id):
         return self._request("POST", "/trajectory/heartbeat", {"task_id": task_id})
+
+    def clock_mapping(self, version=1, attempts=5):
+        import time
+        from realtime import Mapping
+        samples = []
+        for _ in range(attempts):
+            sent = time.monotonic_ns()
+            remote = self._request("GET", "/clock")["panda_ns"]
+            samples.append(Mapping.from_ping(sent, remote, time.monotonic_ns(), version))
+        best = min(samples, key=lambda x: x.error_ns)
+        if best.error_ns > 5_000_000:
+            raise TimeoutError("Panda clock uncertainty exceeds 5 ms")
+        return best
+
+
+class RealtimeClient:
+    """Task-scoped Panda control. Calls use separate HTTP connections."""
+    def __init__(self, robot, task_id):
+        self.robot, self.task_id = robot, task_id
+
+    def __getattr__(self, name):
+        from realtime import CONTROL_OPS, VERSION, unpack, wire
+        if name not in CONTROL_OPS:
+            raise AttributeError(name)
+
+        def call(*args):
+            data = self.robot._request("POST", "/realtime/"+name,
+                                       dict(protocol=VERSION,task_id=self.task_id,args=wire(args)))
+            if data["task_id"] != self.task_id or data["protocol"] != VERSION:
+                raise ValueError("foreign controller reply")
+            return data["result"] if name=="read" else unpack(data["result"])
+        return call
+
+    def state(self):
+        return self.read()
+
+    def heartbeat(self):
+        return self.robot.heartbeat(self.task_id)

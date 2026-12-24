@@ -2,6 +2,31 @@
 
 当前模型为 A033 Real R5 checkpoint-12000，使用 EMA 和 FP32。保留 A028-K4 和零动作 mock 接口。分阶段验收见 [PLAN.md](PLAN.md)。
 
+## AirGoal 开发者 B 离线联调
+
+在仓库根目录执行以下命令。模拟入口固定使用本机 C++ sim、可控时钟、三路合成 RGB、Mock 策略和三个 A 接口替身，不读取部署地址或连接 Franka。控制器行协议已经更新，需重新编译。
+
+```bash
+cmake -S . -B build -DWITH_FRANKA=OFF
+cmake --build build -j4
+./build/trajectory_queue_test
+python3 -m jetson.mock_realtime
+python3 -m jetson.mock_realtime --close
+python3 -m jetson.realtime_log build/*.jsonl
+python3 -m unittest discover -s tests -p test_realtime.py -v
+```
+
+两次运行分别生成独立的 `build/<id>.jsonl`。以 `task_id → run_id → request_id → window_id → event_id` 关联记录。第 26 步冻结进度，第 30 步收到预测。普通路径保留已承诺的六步，再提交 N7–N38。闭爪路径在第 32 步边界只执行一次闭爪，收到匹配结果和新阶段许可后创建新 run，使用两组三路图和原 z。模拟在停止确认后返回 `UNVERIFIED`。分位数来自可控时间轴，不能用于配置真机。
+
+### 与 A 对接
+
+- 公共协议见 `realtime.py`。相机顺序为 front、wrist、left。时间统一为 Panda 单调时钟整数纳秒。策略 50 ms，关节位置单位 rad，夹爪总宽和单指位置单位 m。用 `state_id` 核对同一快照，状态时间与可用时间分别记录。
+- Panda 由本地装配代码在 `create_server` 之前调用 `robot.action_buffer.ActionBuffer(backend, guard, task_id, log)`。每个实例绑定一次任务，HTTP 无法创建 guard 或解除停止锁定。未装配时 `/realtime/*` 默认关闭。装配后旧运动入口不能向同一队列追加。现有同步对照和旧客户端仍独立保留。
+- Jetson 调用 `jetson.vla_client.run_realtime(robot, cameras, task, observation, manager, url, log)`。robot 为 RobotClient，url 为 RTX 的完整 /infer 地址。task 包含与 Panda 一致的新 task_id、goal_xyz_m、calib_id 和训练指令。两端 log 分别使用 `with Journal(path) as log`，来自 `jetson.realtime_log`，使用不同的新文件。真实部署还需 A 的三个模块显式声明 hardware_ready、现场配置与人工确认。联调入口不会自动启动真机。
+- A 的 build 返回实测 q、gripper_position_m、state_id、frame_ids、instruction、camera_order、images、image_history、camera_metadata 和 diagnostics。图像使用三路 384×384 RGB 的无损 PNG Base64。diagnostics 记录选帧时间与 age_ns。首帧由 task["first"] 标识。旧模型兼容路径独立。指定参考风格时由上游提供已编码的 style_z、reference_id、style_source（reference 或 reuse）。
+- update 返回 TaskDecision，阶段或许可改变必须增大 phase_version。plan_grip 返回 GripPlan，last_row 表示最后允许的手臂行，事件行号从 1 开始。每次只承诺至首个夹爪屏障。guard.prepare 返回 GuardResult，曲线从 plan.boundary 开始，每段 Segment.end 包含 q、dq 和 ddq。现有安全门只接受首尾静止、无需另附制动段的原生周期曲线。过期、错版、未对齐、夹爪越界和未通过检查的结果均不会用于下一次提交。
+- 模拟配置为 32 步窗口、6 步预取。实际窗口、提前量和超时从 config/robot.yaml 读取。现场需先验证时钟、反馈频率、连续段对齐、全链路耗时、制动与失联保护。真机开关默认关闭。
+
 ## 分布式拓扑
 
 | 设备 | 地址 | 职责 |

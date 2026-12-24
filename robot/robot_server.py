@@ -109,10 +109,11 @@ class ControllerBridge:
 
     def robot_state(self):
         """Return measured q, desired q_d and the last command as separate vectors."""
-        line = self._request("state")
+        line = self._request("feedback")
         if line.startswith("error "):
             raise RuntimeError(f"closed-loop controller failed: {line[6:]}")
-        values = list(map(float, line.split()))
+        fields = line.split()
+        values = list(map(float, fields[:46]))
         if len(values) != 46:
             raise RuntimeError(
                 f"controller returned {len(values)} state values, expected 46; "
@@ -122,6 +123,9 @@ class ControllerBridge:
             raise RuntimeError("invalid controller feedback")
         if self.live and abs(values[43] - 1) > 1e-6:
             raise RuntimeError("invalid measured end-effector pose")
+        if len(fields) != 49:
+            raise RuntimeError("missing feedback timestamps; rebuild franka_controller")
+        self.arm_ns, self.executed_ns, self.progress_ns = map(int, fields[46:])
         return {"dq": joints(values[21:28]), "O_T_EE": values[28:44] if self.live else None,
                 "collision": bool(values[44]), "feedback_age_s": values[45],
                 "q": joints(values[:7]), "q_d": joints(values[7:14]),
@@ -131,9 +135,10 @@ class ControllerBridge:
         return self.robot_state()["q"]
 
     def gripper_state(self):
-        values = self._request("gripper-state").split()
-        if len(values) != 2 or values[1] not in ("0", "1"):
+        values = self._request("gripper-feedback").split()
+        if len(values) != 3 or values[1] not in ("0", "1"):
             raise RuntimeError(f"controller returned invalid gripper state: {' '.join(values)}")
+        self.grip_ns = int(values[2])
         width = float(values[0])
         if not math.isfinite(width) or width < 0:
             raise RuntimeError("controller returned invalid gripper width")
@@ -165,7 +170,7 @@ class ControllerBridge:
         if line != "done":
             raise RuntimeError(f"controller rejected trajectory: {line}")
 
-    def queue_trajectory(self, plan, start_q):
+    def queue_trajectory(self, plan, start_q, deadline=None):
         targets = plan["chunk_targets"]
         durations = plan["chunk_durations"]
         velocities = plan["chunk_velocities"]
@@ -177,7 +182,8 @@ class ControllerBridge:
                        *velocities[index], *velocities[index + 1],
                        *accelerations[index], *accelerations[index + 1]]
             values.extend([*segment, events[index]])
-        line = self._request("queue " + " ".join(map(str, values)))
+        prefix = "queue " if deadline is None else f"commit {deadline} "
+        line = self._request(prefix + " ".join(map(str, values)))
         if not line.startswith("queued "):
             raise RuntimeError(f"controller rejected queued trajectory: {line}")
         return int(line.split()[1])
@@ -200,6 +206,10 @@ class ControllerBridge:
             "accepted_steps": int(fields[5]), "executed_steps": float(fields[6]),
             "remaining_s": float(fields[7]),
         }
+
+    def signal_stop(self):
+        import signal
+        self.process.send_signal(signal.SIGUSR1)
 
     def stop_loop(self):
         if self._request("closed-loop-stop") != "stopped":
@@ -249,7 +259,8 @@ class RobotBackend:
         self.stop_confirmed = False
         self.feedback = {"dq": [0.0] * 7, "O_T_EE": None, "collision": False,
                          "feedback_age_s": 0.0}
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.actions = None
         self.controller = None
         if mode in ("read-only", "hardware"):
             self.controller = ControllerBridge(Path(executable), robot_ip, cfg)
@@ -394,7 +405,19 @@ class RobotBackend:
                 if self.feedback["feedback_age_s"] > float(self.cfg["max_age_s"]):
                     raise SafetyError("state expired while reading gripper")
             result = self._remember_state(self.q)
+            now = time.monotonic_ns()
+            arm_ns = getattr(self.controller, "arm_ns", now)
+            grip_ns = getattr(self.controller, "grip_ns", now)
+            if not 0 <= now-grip_ns <= float(self.cfg["max_age_s"])*1e9:
+                raise SafetyError("gripper feedback stale")
+            result.update(arm_ns=arm_ns, grip_ns=grip_ns, run_id="", queue_version=0,
+                          progress_ns=getattr(self.controller, "progress_ns", 0) or arm_ns,
+                          accepted_steps=0, executed_ns=0, progress_valid=True)
             if self.controller and progress is not None:
+                executed = round(progress.get("executed_steps", 0)*50_000_000)
+                sampled = getattr(self.controller, "executed_ns", executed) if self.mode == "hardware" else executed
+                result.update(accepted_steps=progress.get("accepted_steps", 0),
+                              executed_ns=sampled, progress_valid=abs(sampled-executed)<=5_000_000)
                 result["closed_loop"] = progress
             return result
 
@@ -409,6 +432,7 @@ class RobotBackend:
                 "stop_requested": self.stop_requested.is_set(),
                 "stop_confirmed": self.stop_confirmed,
                 "controller_status": controller_status,
+                "realtime_task_id": self.actions.task_id if self.actions else None,
                 "closed_loop_ready": bool(
                     self.mode == "hardware" and self.enable_motion and self.enable_model_chunk
                     and self.enable_hardware_closed_loop and self.cfg.get("closed_loop_enabled")
@@ -872,7 +896,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         size = int(self.headers.get("Content-Length", 0))
-        maximum = 512 * 1024 if self.path.startswith("/trajectory") else 4096
+        maximum = 512 * 1024 if self.path.startswith(("/trajectory","/realtime/")) else 4096
         if not 0 < size <= maximum:
             raise ValueError(f"request body must contain at most {maximum} bytes")
         return json.loads(self.rfile.read(size))
@@ -884,6 +908,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
+            if self.path == "/clock":
+                return self._json(200, {"panda_ns": time.monotonic_ns()})
             if self.path == "/state":
                 return self._json(200, self.server.backend.state())
             if self.path in ("/status", "/health"):
@@ -897,6 +923,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             body = self._body()
+            actions = self.server.backend.actions
+            if self.path.startswith("/realtime/"):
+                from realtime import CONTROL_OPS, VERSION, unpack, wire
+                op = self.path[len("/realtime/"):]
+                if (not actions or op not in CONTROL_OPS or body["protocol"] != VERSION
+                        or actions.task_id != body["task_id"]):
+                    raise SafetyError("realtime session unavailable")
+                result = getattr(actions,op)(*unpack(body["args"]))
+                return self._json(200,dict(protocol=VERSION,task_id=actions.task_id,result=wire(result)))
+            if actions and self.path in ("/action","/move","/trajectory/action","/trajectory/queue"):
+                raise SafetyError("controller reserved for approved realtime candidates")
+            if actions and self.path == "/trajectory/stop":
+                from realtime import wire
+                return self._json(200,wire(actions.request_stop("manual")))
             if self.path == "/validate":
                 action, duration = self._action(body)
                 return self._json(200, self.server.backend.validate(

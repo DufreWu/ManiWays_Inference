@@ -452,6 +452,11 @@ class PickCubeModel:
             self.training_artifacts = _resolve_config_path(self.training_artifacts)
         self.precision = model_config.get("precision", "fp32")
         self.next_seed = int(model_config.get("initial_seed", 0))
+        self.reference_id = model_config.get("reference_id")
+        self.style_source = model_config.get("style_source", "reference")
+        if self.reference_id and (self.style_source not in ("reuse","reference")
+                                  or model_config.get("style_z") is None):
+            raise ModelConfigurationError("reference/reuse needs an encoded style_z and source")
         self.style_z = model_config.get("style_z")
         self.prior_seed = model_config.get("prior_seed")
         self.current_task_id = None

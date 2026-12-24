@@ -259,14 +259,19 @@ class HardwareClosedLoopRunner:
     The robot keeps moving in the controller while this thread waits for inference.
     """
 
+    @staticmethod
+    def from_modules(*args, **kwargs):
+        """Use the task-scoped scheduler when the three A interfaces are supplied."""
+        from .scheduler import Scheduler
+        return Scheduler(*args, **kwargs)
+
     def __init__(self, infer_window: Callable[[], Prediction], append_window, status_window,
                  window_steps, windows, *, interval_s, prefetch_steps,
                  max_observation_age_s, latency_margin=1.25, poll_interval_s=0.01,
                  completion_timeout_s=180.0, clock=time.monotonic, sleep=time.sleep,
-                 stop_loop=None, health_check=None, rtc=None):
+                 stop_loop=None, health_check=None):
         self.stop_loop = stop_loop
         self.health_check = health_check or (lambda: None)
-        self.rtc = rtc  # Reserved for future conditioning. No action rewriting.
         self.buffer = CommittedActions()
         self.submitting = False
         if windows < 1:

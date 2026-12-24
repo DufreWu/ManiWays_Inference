@@ -2,6 +2,7 @@
 
 #include "control.hpp"
 #include <cmath>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -29,7 +30,7 @@ public:
     }
 
     void append(const std::vector<TrajectorySegment>& segments, const Q& start,
-                double tolerance = 1e-9) {
+                double tolerance = 1e-9, long long deadline = 0) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (closed_) throw std::runtime_error("trajectory queue is closed");
         if (segments.empty()) throw std::invalid_argument("cannot append an empty window");
@@ -42,12 +43,22 @@ public:
                                 tail_.end_acceleration, tolerance))
                 throw std::runtime_error("trajectory window derivatives are discontinuous");
         }
+        check_deadline(deadline);
         queue_.push_back(segments);
         tail_ = segments.back();
         has_tail_ = true;
         ++accepted_windows_;
         accepted_segments_ += segments.size();
         window_ends_.push_back(accepted_segments_);
+    }
+
+    void tail_event(int kind, long long deadline) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_ || queue_.empty() || tail_.gripper_event || (kind != -1 && kind != 1)
+            || tail_.end_velocity != Q{} || tail_.end_acceleration != Q{})
+            throw std::runtime_error("no pending stationary jaw boundary");
+        check_deadline(deadline);
+        queue_.back().back().gripper_event = tail_.gripper_event = kind;
     }
 
     // True once any window was accepted; the tail stays valid while the last
@@ -119,8 +130,9 @@ public:
         return result;
     }
 
-    void clear() {
+    void clear(bool reopen = false) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (reopen) closed_ = false;
         queue_.clear();
         front_index_ = 0;
         window_ends_.clear();
@@ -131,6 +143,12 @@ public:
     }
 
 private:
+    static void check_deadline(long long deadline) {
+        if (deadline && std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count() >= deadline)
+            throw std::runtime_error("commit expired");
+    }
+
     TrajectorySegment take_front() {
         active_ = queue_.front()[front_index_];
         if (++front_index_ == queue_.front().size()) {

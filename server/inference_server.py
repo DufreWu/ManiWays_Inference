@@ -3,6 +3,7 @@ import json
 import traceback
 
 from common import config
+from realtime import Context, VERSION, CAMERAS, unpack
 from .preprocessing import preprocess
 from .vla_model import create_model
 
@@ -41,7 +42,18 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 16 * 1024**2:
                 return self._json_error(413, "request too large")
             obs = json.loads(self.rfile.read(size))
+            context = None
+            if "protocol" in obs:
+                context = unpack(obs["context"])
+                if (obs["protocol"] != VERSION or not isinstance(context, Context)
+                        or tuple(obs["camera_order"]) != CAMERAS
+                        or (context.task_id, context.request_id, context.state_id) !=
+                           (obs["task_id"], obs["id"], obs["robot_state_id"])):
+                    raise ValueError("invalid realtime request")
             inputs = preprocess(obs)
+            if context and any(im.shape != (384, 384, 3) for group in inputs[4] if group
+                               for im in group.values()):
+                raise ValueError("expected native 384x384 views")
             request_id = obs["id"]
             if not isinstance(request_id, str) or not request_id:
                 raise ValueError("invalid request id")
@@ -49,6 +61,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json_error(400, f"invalid observation: {exc}")
         try:
             begin_task = getattr(self.server.model, "begin_task", None)
+            if context:
+                model = self.server.model
+                first = inputs[4][0] is None
+                if first == (model.current_task_id == context.task_id):
+                    raise ValueError("model task changed or first history replayed")
             if callable(begin_task):
                 begin_task(obs.get("task_id"))
             actions = self.server.model.predict(*inputs)
@@ -82,6 +99,16 @@ class Handler(BaseHTTPRequestHandler):
             style_z = getattr(self.server.model, "task_style_z", None)
             if style_z is not None:
                 response["style_z"] = style_z
+            if context:
+                model = self.server.model
+                info = getattr(model.policy, "style_state", None) or {}
+                source = info.get("source")
+                if source == "fixed" and model.reference_id:
+                    source = model.style_source
+                seed = (info.get("prior_sampling") or {}).get("seed")
+                response.update(protocol=VERSION, context=obs["context"], camera_order=CAMERAS,
+                                style=dict(source=source, seed=seed,
+                                           reference_id=getattr(model, "reference_id", None)))
             if gripper is not None:
                 response["gripper"] = gripper
             data = json.dumps(response, allow_nan=False).encode()
