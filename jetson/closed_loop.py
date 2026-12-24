@@ -6,6 +6,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, Future
 from dataclasses import dataclass
 import math
+import threading
 import time
 from typing import Callable, Any
 
@@ -37,7 +38,7 @@ class WindowContinuity:
             raise ValueError("new window does not continue from the previous endpoint")
         endpoint = list(start)
         for action in window.actions:
-            endpoint = [value + delta for value, delta in zip(endpoint, action)]
+            endpoint = [value + delta for value, delta in zip(endpoint, action[:7])]
         self._endpoint = endpoint
 
     @property
@@ -73,7 +74,7 @@ class ClosedLoopPrefetch:
         if not isinstance(actions, list) or not actions:
             raise ValueError("invalid prefetched VLA actions")
         selected = actions[:self.window_steps]
-        if any(not isinstance(action, list) or len(action) != 7 for action in selected):
+        if any(not isinstance(action, list) or len(action) not in (7, 8) for action in selected):
             raise ValueError("invalid prefetched VLA action dimension")
         interval = float(reply["action_interval_s"])
         return Window(
@@ -105,7 +106,7 @@ class ClosedLoopPrefetch:
 
 
 class ClosedLoopSequencer:
-    """Plan sequential 20-step windows with at most one prefetch in flight."""
+    """Plan sequential native-horizon windows with at most one prefetch in flight."""
 
     def __init__(self, infer_window, start, window_steps, tolerance=1e-6):
         self.prefetcher = ClosedLoopPrefetch(infer_window, window_steps)
@@ -182,112 +183,232 @@ class WindowQueue:
         return self._completed
 
 
-class ClosedLoopSimulatorRunner:
-    """Prefetch the next VLA window while a simulator consumes the active one."""
+@dataclass(frozen=True)
+class Prediction:
+    """Absolute model targets plus the moment they were predicted for."""
 
-    def __init__(self, infer_window, append_window, consume_window,
-                 start, window_steps, windows, capacity=2, tolerance=1e-6):
-        if windows < 1:
-            raise ValueError("windows must be positive")
-        self.prefetcher = ClosedLoopPrefetch(infer_window, window_steps)
-        self.queue = WindowQueue(start, capacity=capacity, tolerance=tolerance)
-        self.append_window = append_window
-        self.consume_window = consume_window
-        self.windows = int(windows)
+    request_id: str
+    targets: list[list[float]]
+    interval_s: float
+    observed_q: list[float]
+    observed_mono: float
+    # Step counters reported by the controller together with observed_q; None
+    # before the first window was queued.
+    executed_steps: float | None = None
+    accepted_steps: int | None = None
 
-    def run(self):
-        try:
-            self.prefetcher.prefetch()
-            active = self.prefetcher.take()
-            self.queue.append(active)
-            self.append_window(active)
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sim-consume") as consumer:
-                for index in range(self.windows):
-                    if index + 1 >= self.windows:
-                        self.consume_window(active)
-                        self.queue.pop()
-                        break
-                    consumed = consumer.submit(self.consume_window, active)
-                    self.prefetcher.prefetch()
-                    following = self.prefetcher.take()
-                    if consumed.done():
-                        raise RuntimeError(
-                            "closed-loop queue underflow: next window was not ready "
-                            "before active window completed"
-                        )
-                    self.queue.append(following)
-                    self.append_window(following)
-                    consumed.result()
-                    self.queue.pop()
-                    active = following
-            if self.queue.depth != 0:
-                raise RuntimeError("closed-loop simulator queue did not drain")
-            return self.queue.completed
-        finally:
-            self.prefetcher.cancel()
 
-    def close(self):
-        self.prefetcher.close()
+def validate_reply(reply, *, request_id, task_id, interval_s):
+    """Check that a reply answers this request, in the units the executor expects."""
+    if reply.get("id") != request_id:
+        raise ValueError(f"VLA reply {reply.get('id')!r} does not answer request {request_id!r}")
+    if reply.get("task_id") != task_id:
+        raise ValueError("VLA reply belongs to a different task")
+    semantics = reply.get("action_semantics")
+    formats = {"joint_delta_rad": (7, "rad"),
+               "joint_delta_rad_plus_gripper": (8, ["rad"] * 7 + ["normalized"])}
+    if semantics not in formats or reply.get("type") != semantics:
+        raise ValueError(f"unsupported VLA action semantics: {semantics!r}")
+    dimension, units = formats[semantics]
+    if reply.get("units") != units:
+        raise ValueError(f"unexpected VLA action units: {reply.get('units')!r}")
+    if reply.get("joint_order") != [f"J{index}" for index in range(1, 8)]:
+        raise ValueError("unexpected VLA joint order")
+    interval = reply.get("action_interval_s")
+    if type(interval) not in (int, float) or not math.isclose(
+            interval, interval_s, rel_tol=0.01, abs_tol=1e-6):
+        raise ValueError(f"VLA action interval {interval!r} disagrees with {interval_s} s")
+    actions = reply.get("actions")
+    if not isinstance(actions, list) or not 1 <= len(actions) <= 64 \
+            or reply.get("horizon") != len(actions):
+        raise ValueError("VLA action count disagrees with its horizon")
+    for action in actions:
+        if not isinstance(action, list) or len(action) != dimension or not all(
+                type(value) in (int, float) and math.isfinite(value) for value in action):
+            raise ValueError(f"expected {dimension} finite values per VLA action")
+        if dimension == 8 and not -1.0 <= action[7] <= 1.0:
+            raise ValueError("invalid normalized gripper command")
+    return actions
 
-    def __enter__(self):
-        return self
 
-    def __exit__(self, exc_type, exc, tb):
-        self.close()
+def targets_from_deltas(q, actions):
+    """Undo the wire format: deltas are relative to the q sent with the request."""
+    current, targets = list(q), []
+    for action in actions:
+        current = [value + delta for value, delta in zip(current, action[:7])]
+        targets.append(current + list(action[7:]))
+    return targets
+
+
+def deltas_from_targets(start, targets):
+    previous, actions = list(start), []
+    for target in targets:
+        actions.append([value - base for value, base in zip(target[:7], previous)]
+                       + list(target[7:]))
+        previous = target[:7]
+    return actions
 
 
 class HardwareClosedLoopRunner:
-    """Fail-closed orchestration for the C++ libfranka realtime queue."""
+    """Schedule windows on the controller's execution timeline.
 
-    def __init__(self, infer_window, append_window, status_window,
-                 start, window_steps, windows, *, poll_interval_s=0.01,
-                 completion_timeout_s=180.0):
+    The next observation is taken once the controller reports that the remaining
+    queued motion is about as long as one observe-infer-append cycle. Targets whose
+    time has passed by the handoff are dropped, the others keep their absolute value.
+    The robot keeps moving in the controller while this thread waits for inference.
+    """
+
+    def __init__(self, infer_window: Callable[[], Prediction], append_window, status_window,
+                 window_steps, windows, *, interval_s, prefetch_steps,
+                 max_observation_age_s, latency_margin=1.25, poll_interval_s=0.01,
+                 completion_timeout_s=180.0, clock=time.monotonic, sleep=time.sleep):
         if windows < 1:
             raise ValueError("windows must be positive")
-        self.prefetcher = ClosedLoopPrefetch(infer_window, window_steps)
-        self.continuity = WindowContinuity(1e-6)
-        self.start = list(start)
+        if not 1 <= window_steps <= 64:
+            raise ValueError("window_steps must be between 1 and 64")
+        self.infer_window = infer_window
         self.append_window = append_window
         self.status_window = status_window
+        self.window_steps = int(window_steps)
         self.windows = int(windows)
+        self.interval_s = float(interval_s)
+        self.prefetch_s = float(prefetch_steps) * self.interval_s
+        self.max_observation_age_s = float(max_observation_age_s)
+        self.latency_margin = float(latency_margin)
         self.poll_interval_s = float(poll_interval_s)
         self.completion_timeout_s = float(completion_timeout_s)
+        self.clock = clock
+        self.sleep = sleep
+        self.latency_s = 0.0
+        self.endpoint = None
+        self.window_ids: list[str] = []
+
+    @property
+    def lead_s(self):
+        return max(self.prefetch_s, self.latency_margin * self.latency_s)
+
+    def _predict(self):
+        started = self.clock()
+        prediction = self.infer_window()
+        age = self.clock() - prediction.observed_mono
+        if age > self.max_observation_age_s:
+            raise RuntimeError(
+                f"prediction {prediction.request_id} expired: observation is {age:.3f} s old, "
+                f"limit {self.max_observation_age_s:.3f} s"
+            )
+        return prediction, started
+
+    def _append(self, prediction, start, skip, started):
+        selected = prediction.targets[skip:skip + self.window_steps]
+        if not selected:
+            raise RuntimeError(
+                f"prediction {prediction.request_id} has no targets left at the handoff "
+                f"(skipped {skip} of {len(prediction.targets)})"
+            )
+        window = Window(prediction.request_id, deltas_from_targets(start, selected),
+                        prediction.interval_s, len(prediction.targets))
+        queued = self.append_window(window, start)
+        self.endpoint = list(queued["target_q"])
+        self.window_ids.append(window.request_id)
+        self.latency_s = max(self.latency_s, self.clock() - started)
+
+    def _active_status(self):
+        status = self.status_window()
+        if status.get("state") != "active":
+            raise RuntimeError(
+                "closed-loop queue underflow: controller stopped before the next window "
+                f"was appended (state={status.get('state')!r})"
+            )
+        return status
+
+    def _wait_for_trigger(self):
+        """Wait on executed progress; queued-but-not-moving never triggers."""
+        deadline = self.clock() + self.completion_timeout_s
+        while True:
+            status = self._active_status()
+            if (status["executed_steps"] > 0 and status["depth"] < status["capacity"]
+                    and status["remaining_s"] <= self.lead_s):
+                return
+            if self.clock() >= deadline:
+                raise TimeoutError("closed-loop execution progress watchdog expired")
+            self.sleep(self.poll_interval_s)
 
     def run(self):
-        self.prefetcher.prefetch()
-        active = self.prefetcher.take()
-        self.continuity.commit(self.start, active)
-        self.append_window(active)
-        accepted = 1
-        while accepted < self.windows:
-            self.prefetcher.prefetch()
-            following = self.prefetcher.take()
-            status = self.status_window()
-            if status.get("state") != "active":
-                raise RuntimeError(
-                    "hardware closed-loop queue underflow: controller stopped before append"
-                )
-            self.continuity.commit(self.continuity.endpoint, following)
-            self.append_window(following)
-            active = following
-            accepted += 1
-        deadline = time.monotonic() + self.completion_timeout_s
+        prediction, started = self._predict()
+        latency = self.clock() - started
+        window_s = min(self.window_steps, len(prediction.targets)) * self.interval_s
+        if self.windows > 1 and self.latency_margin * latency >= window_s:
+            raise RuntimeError(
+                f"inference latency {latency:.3f} s cannot keep up with a {window_s:.3f} s "
+                "window; no motion was sent"
+            )
+        self._append(prediction, prediction.observed_q, 0, started)
+        while len(self.window_ids) < self.windows:
+            self._wait_for_trigger()
+            prediction, started = self._predict()
+            if prediction.executed_steps is None or prediction.accepted_steps is None:
+                raise RuntimeError("prediction carries no execution progress")
+            status = self._active_status()
+            if (status["accepted_steps"] != prediction.accepted_steps
+                    or status["accepted_windows"] != len(self.window_ids)):
+                raise RuntimeError("queued trajectory changed after the observation")
+            if status["depth"] >= status["capacity"]:
+                raise RuntimeError("closed-loop queue is full at the handoff")
+            # Target i is due i + 1 steps after the observation; the first appended
+            # segment ends one step after everything already accepted.
+            skip = max(0, round(prediction.accepted_steps - prediction.executed_steps))
+            self._append(prediction, self.endpoint, skip, started)
+        return self._wait_for_completion()
+
+    def _wait_for_completion(self):
+        deadline = self.clock() + self.completion_timeout_s
         while True:
             status = self.status_window()
             state = status.get("state")
             if state == "completed":
-                return accepted
+                if status["completed_window_ids"] != self.window_ids:
+                    raise RuntimeError(
+                        "controller did not execute every accepted window: "
+                        f"{status['completed_window_ids']} of {self.window_ids}"
+                    )
+                return len(self.window_ids)
             if state != "active":
-                raise RuntimeError(f"hardware closed-loop stopped unexpectedly: {state}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("hardware closed-loop completion watchdog expired")
-            time.sleep(self.poll_interval_s)
+                raise RuntimeError(f"closed loop stopped unexpectedly: {state}")
+            if self.clock() >= deadline:
+                raise TimeoutError("closed-loop completion watchdog expired")
+            self.sleep(self.poll_interval_s)
 
-    def close(self):
-        self.prefetcher.close()
+
+class SimulatorConsumer:
+    """Play the role of the realtime thread for the mock-only C++ simulator."""
+
+    def __init__(self, next_segment, status_window, *, poll_interval_s=0.002):
+        self.next_segment = next_segment
+        self.status_window = status_window
+        self.poll_interval_s = poll_interval_s
+        self.error: Exception | None = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="sim-consume", daemon=True)
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                if self.status_window()["state"] == "active":
+                    self.next_segment()
+                else:
+                    self._stop.wait(self.poll_interval_s)
+        except Exception as exc:
+            self.error = exc
+
+    def status(self):
+        if self.error is not None:
+            raise RuntimeError(f"simulator consumer failed: {self.error}") from self.error
+        return self.status_window()
 
     def __enter__(self):
+        self._thread.start()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        self.close()
+        self._stop.set()
+        self._thread.join()

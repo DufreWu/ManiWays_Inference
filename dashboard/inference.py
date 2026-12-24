@@ -22,21 +22,26 @@ class DashboardInferenceService:
         self.network = network
         self.robot_cfg = robot_cfg
         self.http = build_opener(ProxyHandler({}))
+        self.task_id = uuid.uuid4().hex
 
     def run(self, instruction: str) -> dict[str, Any]:
         started = time.monotonic()
         images, metadata, history = self.cameras.observation_frames()
         state = self.robot.state()
         q = joints(state["q"])
+        gripper_position_m = state.get("gripper_position_m")
+        if gripper_position_m is None:
+            raise RuntimeError("robot state is missing measured gripper_position_m")
         observation = {
             "id": uuid.uuid4().hex,
+            "task_id": self.task_id,
             "instruction": instruction,
             "images": images,
             "image_history": history,
             "q": q,
             "robot_state_id": state["state_id"],
             "camera_metadata": metadata,
-            "gripper_position_m": self.robot_cfg.get("gripper_position_m"),
+            "gripper_position_m": gripper_position_m,
         }
         url = f"http://{self.network['server_ip']}:{self.network['port']}/infer"
         network_started = time.monotonic()

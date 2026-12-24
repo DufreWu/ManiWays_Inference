@@ -24,7 +24,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/status":
             return self._json_error(404, "unknown endpoint")
-        data = json.dumps({"model_mode": self.server.model.mode}).encode()
+        data = json.dumps({
+            "model_mode": self.server.model.mode,
+            "instruction": self.server.model.expected_instruction,
+        }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -49,15 +52,24 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             model = self.server.model
+            begin_task = getattr(model, "begin_task", None)
+            if callable(begin_task):
+                begin_task(observation.get("task_id"))
             actions = model.predict(*inputs)
             data = json.dumps(
                 {
                     "id": request_id,
-                    "type": "joint_delta_rad",
+                    "task_id": observation.get("task_id"),
+                    "type": "joint_delta_rad_plus_gripper",
                     "actions": actions,
                     "action_semantics": model.action_semantics,
                     "joint_order": ["J1", "J2", "J3", "J4", "J5", "J6", "J7"],
-                    "units": "rad",
+                    "units": ["rad"] * 7 + ["normalized"],
+                    "gripper": {
+                        "output_index": 7,
+                        "command_semantics": "-1 close, +1 open",
+                        "state_field": "gripper_position_m",
+                    },
                     "horizon": model.horizon,
                     "action_interval_s": model.action_step_s,
                     "model_mode": model.mode,

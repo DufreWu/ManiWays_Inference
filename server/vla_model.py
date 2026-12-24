@@ -292,7 +292,7 @@ class ManiWaysRDTModel:
     """
 
     mode = "rdt"
-    action_semantics = "joint_delta_rad"
+    action_semantics = "joint_delta_rad_plus_gripper"
 
     def __init__(self, model_config):
         self.contract = CheckpointContract(model_config["checkpoint_path"])
@@ -396,7 +396,7 @@ class ManiWaysRDTModel:
         ordered = []
         for frame in image_history:
             for name in self.view_order:
-                ordered.append(frame[name])
+                ordered.append(None if frame is None else frame[name])
 
         normalized_state = self.contract.normalize_state(q, gripper_position_m)
         try:
@@ -422,14 +422,14 @@ class ManiWaysRDTModel:
             previous = target
         if not np.isfinite(deltas).all():
             raise ModelInferenceError("converted action deltas are non-finite")
-        return deltas.tolist()
+        return np.column_stack((deltas, targets[:, 7])).tolist()
 
 
 class PickCubeModel:
     """Adapter for the checkpoint-bound ManiWays PickCube runtime."""
 
     mode = "pickcube"
-    action_semantics = "joint_delta_rad"
+    action_semantics = "joint_delta_rad_plus_gripper"
     horizon = 64
     action_step_s = 0.05
 
@@ -438,6 +438,13 @@ class PickCubeModel:
         "wrist": "wrist",
         "external_top": "left",
     }
+
+    # Training framing of the 1280x720 cameras.
+    _CAMERA_SHAPE = (720, 1280)
+    _FIXED_COLUMNS = slice(280, 1000)  # centered 720x720
+    _WRIST_COLUMNS = slice(400, 1264)  # columns 400-1263, padded to a square
+    _WRIST_SIZE = (384, 320)
+    _WRIST_PADDING = 32
 
     def __init__(self, model_config):
         self.device = model_config.get("device", "cuda:0")
@@ -452,6 +459,11 @@ class PickCubeModel:
             self.training_artifacts = _resolve_config_path(self.training_artifacts)
         self.precision = model_config.get("precision", "fp32")
         self.next_seed = int(model_config.get("initial_seed", 0))
+        self.style_z = model_config.get("style_z")
+        self.prior_seed = model_config.get("prior_seed")
+        self.current_task_id = None
+        self.task_initialized = False
+        self.task_style_z = None
         self.lock = threading.Lock()
         self.policy = self._load_policy()
         self.native_image_size = tuple(
@@ -460,6 +472,12 @@ class PickCubeModel:
         expected_instruction = self.policy.manifest.get("instruction")
         if not isinstance(expected_instruction, str) or not expected_instruction:
             raise ModelConfigurationError("PickCube checkpoint instruction is missing")
+        configured = model_config.get("instruction")
+        if configured is not None and configured != expected_instruction:
+            raise ModelConfigurationError(
+                "config/model.yaml instruction disagrees with the PickCube checkpoint: "
+                f"{configured!r} != {expected_instruction!r}"
+            )
         self.expected_instruction = expected_instruction
         self.horizon = 64
 
@@ -504,7 +522,6 @@ class PickCubeModel:
     def _prepare_frames(self, frame):
         if not isinstance(frame, dict) or set(frame) != {"front", "left", "wrist"}:
             raise ModelInferenceError("PickCube requires front, left, and wrist images")
-        width, height = self.native_image_size[1], self.native_image_size[0]
         prepared = {}
         for policy_view, protocol_view in self._VIEW_MAP.items():
             image = np.asarray(frame[protocol_view])
@@ -512,12 +529,29 @@ class PickCubeModel:
                 raise ModelInferenceError(
                     f"PickCube camera {protocol_view} must be uint8 RGB"
                 )
-            if image.shape[:2] != (height, width):
-                image = __import__("cv2").resize(
-                    image, (width, height), interpolation=__import__("cv2").INTER_AREA
-                )
+            if image.shape[:2] != self.native_image_size:
+                image = self._training_view(image, protocol_view)
             prepared[policy_view] = np.ascontiguousarray(image)
         return prepared
+
+    def _training_view(self, image, protocol_view):
+        """Reproduce the training crop instead of stretching the full frame."""
+        import cv2
+
+        if image.shape[:2] != self._CAMERA_SHAPE or self.native_image_size != (384, 384):
+            raise ModelInferenceError(
+                f"PickCube camera {protocol_view} is {image.shape[1]}x{image.shape[0]}; "
+                f"expected 1280x720 for a 384x384 policy or the native "
+                f"{self.native_image_size[1]}x{self.native_image_size[0]}"
+            )
+        if protocol_view != "wrist":
+            return cv2.resize(
+                image[:, self._FIXED_COLUMNS], (384, 384), interpolation=cv2.INTER_AREA)
+        resized = cv2.resize(
+            image[:, self._WRIST_COLUMNS], self._WRIST_SIZE, interpolation=cv2.INTER_AREA)
+        return cv2.copyMakeBorder(
+            resized, self._WRIST_PADDING, self._WRIST_PADDING, 0, 0,
+            cv2.BORDER_CONSTANT, value=(0, 0, 0))
 
     @staticmethod
     def _absolute_to_deltas(actions, q):
@@ -534,7 +568,33 @@ class PickCubeModel:
         for index, target in enumerate(targets):
             deltas[index] = target - previous
             previous = target
-        return deltas.tolist()
+        return np.column_stack((deltas, values[:, 7])).tolist()
+
+    def _reset_task(self, identity):
+        options = {}
+        if self.style_z is not None:
+            options["style_z"] = self.style_z
+        elif self.prior_seed is not None:
+            options["prior_seed"] = int(self.prior_seed)
+        self.policy.reset(self.next_seed, **options)
+        self.next_seed += 1
+        self.current_task_id = identity
+        self.task_initialized = True
+        self.task_style_z = None
+
+    def begin_task(self, task_id):
+        """Initialize the policy, and with it style z, once per task."""
+        if not isinstance(task_id, str) or not task_id:
+            raise ModelInferenceError("PickCube requests require a task_id")
+        with self.lock:
+            if not self.task_initialized or task_id != self.current_task_id:
+                self._reset_task(task_id)
+
+    def _check_style(self):
+        z = (getattr(self.policy, "style_state", None) or {}).get("z")
+        if self.task_style_z is not None and z != self.task_style_z:
+            raise ModelInferenceError("policy changed style z within one task")
+        self.task_style_z = z
 
     def predict(
         self,
@@ -558,14 +618,16 @@ class PickCubeModel:
             raise ModelInferenceError("PickCube mode requires two image-history frames")
         qpos = np.asarray([*q, gripper_position_m, gripper_position_m], dtype=np.float64)
         current = self._prepare_frames(images)
-        previous = self._prepare_frames(image_history[0])
+        # None keeps the policy's own mean-image background for missing history.
+        previous = None if image_history[0] is None else self._prepare_frames(image_history[0])
         with self.lock:
-            self.policy.reset(self.next_seed)
-            self.next_seed += 1
+            if not self.task_initialized:
+                self._reset_task("__implicit_task__")
             try:
                 actions = self.policy.predict(qpos, previous, current)
             except Exception as exc:
                 raise ModelInferenceError(f"PickCube inference failed: {exc}") from exc
+            self._check_style()
         return self._absolute_to_deltas(actions, q)
 
 
@@ -577,5 +639,7 @@ def create_model(model_config=None):
     if mode == "rdt":
         return ManiWaysRDTModel(model_config)
     if mode == "pickcube":
-        return PickCubeModel(model_config.get("pickcube", model_config))
+        pickcube = dict(model_config.get("pickcube", model_config))
+        pickcube.setdefault("instruction", model_config.get("instruction"))
+        return PickCubeModel(pickcube)
     raise ModelConfigurationError(f"unknown model mode: {mode}")

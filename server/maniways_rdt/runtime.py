@@ -326,6 +326,8 @@ class ManiWaysRuntime:
         background = tuple(int(value * 255) for value in self.image_processor.image_mean)
         processed = []
         for value in images:
+            if value is None:  # missing history: training-time mean image
+                value = Image.new("RGB", (384, 384), background)
             image = value if isinstance(value, Image.Image) else Image.fromarray(np.asarray(value))
             image = image.convert("RGB")
             width, height = image.size

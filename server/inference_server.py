@@ -16,6 +16,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        if self.path != "/status":
+            return self._json_error(404, "unknown endpoint")
+        model = self.server.model
+        data = json.dumps({
+            "model_mode": model.mode,
+            "instruction": getattr(model, "expected_instruction", None),
+            "horizon": model.horizon,
+            "action_interval_s": model.action_step_s,
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
         if self.path != "/infer":
             return self._json_error(404, "unknown endpoint")
@@ -32,18 +48,42 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self._json_error(400, f"invalid observation: {exc}")
         try:
+            begin_task = getattr(self.server.model, "begin_task", None)
+            if callable(begin_task):
+                begin_task(obs.get("task_id"))
             actions = self.server.model.predict(*inputs)
+            semantics = self.server.model.action_semantics
+            if semantics == "joint_delta_rad":
+                action_type = "joint_delta_rad"
+                units = "rad"
+                gripper = None
+            elif semantics == "joint_delta_rad_plus_gripper":
+                action_type = "joint_delta_rad_plus_gripper"
+                units = ["rad"] * 7 + ["normalized"]
+                gripper = {
+                    "output_index": 7,
+                    "command_semantics": "-1 close, +1 open",
+                    "state_field": "gripper_position_m",
+                }
+            else:
+                raise ValueError(f"unsupported model action semantics: {semantics!r}")
             response = {
                 "id": request_id,
-                "type": "joint_delta_rad",
+                "task_id": obs.get("task_id"),
+                "type": action_type,
                 "actions": actions,
-                "action_semantics": self.server.model.action_semantics,
+                "action_semantics": semantics,
                 "joint_order": ["J1", "J2", "J3", "J4", "J5", "J6", "J7"],
-                "units": "rad",
+                "units": units,
                 "horizon": self.server.model.horizon,
                 "action_interval_s": self.server.model.action_step_s,
                 "model_mode": self.server.model.mode,
             }
+            style_z = getattr(self.server.model, "task_style_z", None)
+            if style_z is not None:
+                response["style_z"] = style_z
+            if gripper is not None:
+                response["gripper"] = gripper
             data = json.dumps(response, allow_nan=False).encode()
         except Exception as exc:
             traceback.print_exc()

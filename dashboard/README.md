@@ -39,7 +39,7 @@ The dashboard supports the colleague inference bundle as model mode `pickcube`. 
 - `pickcube.training_artifacts`: the original `artifact_sha256.txt`, included in the supplied bundle.
 - The exact SigLIP snapshot recorded by the training artifacts, either available in the configured Hugging Face cache or supplied as `pickcube.vision_path`.
 
-The policy requires a 9-D state (seven joints plus both finger positions). The dashboard builds it from robot joint state and duplicates the configured/measured scalar gripper position for the two mimic fingers. Camera views are mapped as `front → external`, `left → external_top`, and `wrist → wrist`, then resized to the checkpoint's native square resolution.
+The policy requires a 9-D state (seven joints plus both finger positions). The dashboard builds it from robot joint state and duplicates the configured/measured scalar gripper position for the two mimic fingers. Camera views are mapped as `front → external`, `left → external_top`, and `wrist → wrist`, then framed as in training: the fixed cameras use a centered 720×720 crop, the wrist camera uses columns 400–1263 with 32 black rows above and below. Input frames must be 1280×720.
 
 This checkpoint accepts only its frozen training instruction. Read it from the loaded checkpoint's `data_contract/manifest.json` and enter that exact text in the dashboard; arbitrary instructions are rejected by the inference server.
 

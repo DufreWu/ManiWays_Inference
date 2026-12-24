@@ -34,8 +34,10 @@ def request_mock_action(robot, camera_cfg, robot_cfg, *, instruction, vla_url,
         "robot_state_id": state["state_id"],
         "camera_metadata": cameras.last_capture_metadata,
         "image_history": [images, images],
-        "gripper_position_m": robot_cfg.get("gripper_position_m"),
+        "gripper_position_m": state.get("gripper_position_m"),
     }
+    if observation["gripper_position_m"] is None:
+        raise MotionTestError("robot state is missing measured gripper_position_m")
     reply = infer(
         build_opener(ProxyHandler({})), vla_url, observation, timeout_s
     )

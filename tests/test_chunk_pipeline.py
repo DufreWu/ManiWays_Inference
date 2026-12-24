@@ -23,37 +23,27 @@ class ChunkPipelineTest(unittest.TestCase):
         self.server.server_close()
         self.backend.close()
 
-    def test_large_model_chunk_is_time_scaled_without_execution(self):
+    def test_large_model_chunk_rejects_time_warping(self):
         state = self.client.state()
         actions = [[0.35, 0, 0, 0, 0, 0, 0], [0.0] * 7]
-        plan = self.client.validate_chunk(
-            actions,
-            self.cfg["model_action_interval_s"],
-            state["q"],
-            state["state_id"],
-        )
-        self.assertGreater(plan["duration_s"], 1.0)
-        self.assertEqual(plan["state_id"], state["state_id"])
-        result = self.client.execute_chunk(
-            actions,
-            self.cfg["model_action_interval_s"],
-            state["q"],
-            state["state_id"],
-            plan["command_id"],
-        )
-        self.assertFalse(result["executed"])
-        self.assertTrue(result["valid"])
+        with self.assertRaisesRegex(Exception, "timing is dynamically infeasible"):
+            self.client.validate_chunk(
+                actions,
+                self.cfg["model_action_interval_s"],
+                state["q"],
+                state["state_id"],
+            )
 
     def test_chunk_rejects_tampering(self):
         state = self.client.state()
-        actions = [[0.1, 0, 0, 0, 0, 0, 0]]
+        actions = [[0.0001, 0, 0, 0, 0, 0, 0]]
         plan = self.client.validate_chunk(
             actions,
             self.cfg["model_action_interval_s"],
             state["q"],
             state["state_id"],
         )
-        changed = [[0.09, 0, 0, 0, 0, 0, 0]]
+        changed = [[0.00009, 0, 0, 0, 0, 0, 0]]
         with self.assertRaises(Exception):
             self.client.execute_chunk(
                 changed,
@@ -69,7 +59,7 @@ class ChunkPipelineTest(unittest.TestCase):
             self.skipTest("build the C++ franka_controller simulator first")
         backend = RobotBackend("mock", self.cfg, executable=executable, robot_ip="-")
         state = backend.state()
-        actions = [[0.001, 0, 0, 0, 0, 0, 0], [0.001, 0, 0, 0, 0, 0, 0]]
+        actions = [[0.0001, 0, 0, 0, 0, 0, 0], [0.0001, 0, 0, 0, 0, 0, 0]]
         try:
             plan = backend.validate_chunk(
                 actions, self.cfg["model_action_interval_s"], state["q"], state["state_id"]
@@ -147,7 +137,7 @@ class ChunkPipelineTest(unittest.TestCase):
             state = client.state()
             endpoint = list(state["q"])
             for window in range(2):
-                action = [0.001] + [0.0] * 6
+                action = [0.0001] + [0.0] * 6
                 queued = client.queue_chunk(
                     [action], self.cfg["model_action_interval_s"], endpoint
                 )
@@ -198,7 +188,7 @@ class ChunkPipelineTest(unittest.TestCase):
             backend = RobotBackend("mock", self_cfg, executable=Path("unused"), robot_ip="-")
             try:
                 start = backend.state()["q"]
-                first = backend.queue_chunk([[0.001] + [0.0] * 6], 0.05, start)
+                first = backend.queue_chunk([[0.0001] + [0.0] * 6], 0.05, start)
                 errors = []
                 thread = threading.Thread(
                     target=lambda: errors.append(backend.next_queued_segment())
@@ -208,7 +198,7 @@ class ChunkPipelineTest(unittest.TestCase):
                 thread.start()
                 self.assertTrue(sleeping.wait(1.0))
                 second = backend.queue_chunk(
-                    [[0.001] + [0.0] * 6], 0.05, first["target_q"]
+                    [[0.0001] + [0.0] * 6], 0.05, first["target_q"]
                 )
                 self.assertEqual(second["depth"], 2)
                 release.set()
@@ -282,34 +272,71 @@ class ChunkPipelineTest(unittest.TestCase):
             finally:
                 backend.close()
 
-    def test_hardware_closed_loop_rebases_initial_window_to_controller_state(self):
-        cfg = dict(self.cfg)
-        cfg["_enable_hardware_closed_loop"] = True
+    def hardware_backend(self, **flags):
+        """Hardware backend whose measured q lags q_d by 0.2 mrad on J1."""
+        cfg = {**self.cfg, **flags}
+
         class FakeBridge:
             def __init__(self, *args, **kwargs):
                 self.process = type("Process", (), {"poll": lambda self: None})()
-                self.q = list(cfg["initial_q"])
-                self.q[0] += 0.001
-                self.queued_start = None
-            def state(self):
-                return list(self.q)
+                self.q_d = list(cfg["initial_q"])
+                self.sent = []
+            def robot_state(self):
+                return {"q": [self.q_d[0] - 0.0002, *self.q_d[1:]],
+                        "q_d": list(self.q_d), "q_command": list(self.q_d)}
             def closed_loop_status(self):
-                return {"state": "idle", "depth": 0}
+                return {"state": "active" if self.sent else "idle", "depth": len(self.sent),
+                        "capacity": 2, "accepted_windows": len(self.sent),
+                        "completed_windows": 0, "accepted_steps": len(self.sent),
+                        "executed_steps": 0.0, "remaining_s": 0.0}
             def queue_trajectory(self, plan, start_q):
-                self.queued_start = list(start_q)
-                return 1
+                self.sent.append((list(start_q), plan))
+                return len(self.sent)
+            def trajectory(self, plan):
+                self.sent.append((plan["chunk_start"], plan))
+                self.q_d = list(plan["chunk_targets"][-1])
             def close(self):
                 pass
+
         with patch("robot.robot_server.ControllerBridge", FakeBridge):
             backend = RobotBackend("hardware", cfg, executable=Path("unused"), enable_motion=True)
-            try:
-                requested = backend.state()
-                backend.queue_chunk(
-                    [[0.0001] + [0.0] * 6], 0.05, cfg["initial_q"]
-                )
-                self.assertEqual(backend.controller.queued_start, requested["q"])
-            finally:
-                backend.close()
+        self.addCleanup(backend.close)
+        return backend
+
+    def test_closed_loop_plans_from_q_d_and_keeps_absolute_targets(self):
+        backend = self.hardware_backend(_enable_hardware_closed_loop=True)
+        state = backend.state()
+        self.assertNotEqual(state["q"], state["q_d"])
+        action = [0.0001] + [0.0] * 6
+        observed = [state["q"][0] + 0.0001, *state["q"][1:]]  # measured slightly earlier
+        first = backend.queue_chunk([action], 0.05, observed, "a")
+        start, plan = backend.controller.sent[0]
+        self.assertEqual(start, state["q_d"])
+        self.assertAlmostEqual(plan["chunk_targets"][0][0], observed[0] + 0.0001, places=12)
+        self.assertEqual(backend.state()["closed_loop"]["accepted_windows"], 1)
+        # Later windows must continue exactly from the queued endpoint.
+        with self.assertRaisesRegex(Exception, "queued endpoint"):
+            backend.queue_chunk([action], 0.05, state["q"], "b")
+        with self.assertRaisesRegex(Exception, "duplicate"):
+            backend.queue_chunk([action], 0.05, first["target_q"], "a")
+        with self.assertRaisesRegex(Exception, "interval"):
+            backend.queue_chunk([action], 0.1, first["target_q"], "b")
+        backend.queue_chunk([action], 0.05, first["target_q"], "b")
+
+    def test_chunk_validation_uses_q_d_and_expires_when_it_moves(self):
+        backend = self.hardware_backend(_enable_trajectory=True, hardware_trajectory_max_velocity_rad_s=0.9,
+                                        hardware_trajectory_max_acceleration_rad_s2=0.9)
+        actions = [[0.0001] + [0.0] * 6]
+        state = backend.state()
+        plan = backend.validate_chunk(actions, 0.05, state["q"], state["state_id"])
+        backend.controller.q_d[0] += 0.001  # well inside the 5 mrad state tolerance
+        with self.assertRaisesRegex(Exception, "validate again"):
+            backend.execute_chunk(actions, 0.05, state["q"], state["state_id"], plan["command_id"])
+        self.assertEqual(backend.controller.sent, [])
+        state = backend.state()
+        plan = backend.validate_chunk(actions, 0.05, state["q"], state["state_id"])
+        backend.execute_chunk(actions, 0.05, state["q"], state["state_id"], plan["command_id"])
+        self.assertEqual(backend.controller.sent[0][0], state["q_d"])
 
     def test_hardware_model_chunk_gate_is_disabled_by_default(self):
         cfg = dict(self.cfg)

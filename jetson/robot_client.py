@@ -88,12 +88,14 @@ class RobotClient:
         }
         return self._chunk_request("POST", "/trajectory/action", payload)
 
-    def queue_chunk(self, actions, action_interval_s, expected_q):
+    def queue_chunk(self, actions, action_interval_s, expected_q, window_id=None):
         payload = {
             "actions": [list(action) for action in actions],
             "action_interval_s": float(action_interval_s),
             "expected_q": list(expected_q),
         }
+        if window_id is not None:
+            payload["window_id"] = str(window_id)
         return self._request("POST", "/trajectory/queue", payload)
 
     def next_queued_segment(self):

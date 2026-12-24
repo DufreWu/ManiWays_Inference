@@ -8,6 +8,20 @@
 #include <stdexcept>
 #include <vector>
 
+// Counters describe what the controller has actually executed, as opposed to what
+// has merely been accepted. remaining_s includes the whole active segment.
+struct QueueProgress {
+    std::size_t depth = 0;
+    std::size_t capacity = 0;
+    std::size_t accepted_windows = 0;
+    std::size_t completed_windows = 0;
+    std::size_t accepted_segments = 0;
+    std::size_t completed_segments = 0;
+    double remaining_s = 0.;
+    double active_duration_s = 0.;
+    bool closed = false;
+};
+
 class TrajectoryQueue {
 public:
     explicit TrajectoryQueue(std::size_t capacity = 2) : capacity_(capacity) {
@@ -17,6 +31,7 @@ public:
     void append(const std::vector<TrajectorySegment>& segments, const Q& start,
                 double tolerance = 1e-9) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) throw std::runtime_error("trajectory queue is closed");
         if (segments.empty()) throw std::invalid_argument("cannot append an empty window");
         if (queue_.size() >= capacity_) throw std::runtime_error("trajectory queue is full");
         if (has_tail_) {
@@ -30,6 +45,16 @@ public:
         queue_.push_back(segments);
         tail_ = segments.back();
         has_tail_ = true;
+        ++accepted_windows_;
+        accepted_segments_ += segments.size();
+        window_ends_.push_back(accepted_segments_);
+    }
+
+    // True once any window was accepted; the tail stays valid while the last
+    // segment executes even though no segment is pending.
+    bool has_tail() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return has_tail_;
     }
 
     bool empty() const {
@@ -43,30 +68,79 @@ public:
 
     TrajectorySegment pop_segment() {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (queue_.empty() || queue_.front().empty())
-            throw std::runtime_error("trajectory queue underflow");
-        auto segment = queue_.front().front();
-        queue_.front().erase(queue_.front().begin());
-        if (queue_.front().empty()) queue_.pop_front();
-        return segment;
+        if (queue_.empty()) throw std::runtime_error("trajectory queue underflow");
+        return take_front();
     }
 
-    std::optional<TrajectorySegment> try_pop_segment() {
+    // Report the segment returned by pop_segment() as fully executed.
+    void complete_active() {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (queue_.empty() || queue_.front().empty()) return std::nullopt;
-        auto segment = queue_.front().front();
-        queue_.front().erase(queue_.front().begin());
-        if (queue_.front().empty()) queue_.pop_front();
-        return segment;
+        finish_active();
+    }
+
+    // Real-time handoff: complete the active segment and take the next one. When
+    // nothing is pending the queue closes under the same lock, so a concurrent
+    // append is either executed or rejected, never silently dropped.
+    std::optional<TrajectorySegment> advance_or_close() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        finish_active();
+        if (queue_.empty()) {
+            closed_ = true;
+            return std::nullopt;
+        }
+        return take_front();
+    }
+
+    void close() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_ = true;
+    }
+
+    QueueProgress progress() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        QueueProgress result;
+        result.depth = queue_.size();
+        result.capacity = capacity_;
+        result.accepted_windows = accepted_windows_;
+        result.completed_windows = completed_windows_;
+        result.accepted_segments = accepted_segments_;
+        result.completed_segments = completed_segments_;
+        result.closed = closed_;
+        if (active_) result.active_duration_s = active_->duration;
+        result.remaining_s = result.active_duration_s;
+        for (const auto& window : queue_)
+            for (const auto& segment : window) result.remaining_s += segment.duration;
+        return result;
     }
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         queue_.clear();
+        window_ends_.clear();
+        active_.reset();
         has_tail_ = false;
+        accepted_windows_ = completed_windows_ = 0;
+        accepted_segments_ = completed_segments_ = 0;
     }
 
 private:
+    TrajectorySegment take_front() {
+        active_ = queue_.front().front();
+        queue_.front().erase(queue_.front().begin());
+        if (queue_.front().empty()) queue_.pop_front();
+        return *active_;
+    }
+
+    void finish_active() {
+        if (!active_) return;
+        active_.reset();
+        ++completed_segments_;
+        if (!window_ends_.empty() && completed_segments_ == window_ends_.front()) {
+            window_ends_.pop_front();
+            ++completed_windows_;
+        }
+    }
+
     static bool same_values(const Q& left, const Q& right, double tolerance) {
         for (std::size_t index = 0; index < left.size(); ++index)
             if (std::abs(left[index] - right[index]) > tolerance) return false;
@@ -81,5 +155,12 @@ private:
     std::deque<std::vector<TrajectorySegment>> queue_;
     TrajectorySegment tail_{};
     bool has_tail_ = false;
+    bool closed_ = false;
+    std::optional<TrajectorySegment> active_;
+    std::deque<std::size_t> window_ends_;
+    std::size_t accepted_windows_ = 0;
+    std::size_t completed_windows_ = 0;
+    std::size_t accepted_segments_ = 0;
+    std::size_t completed_segments_ = 0;
     mutable std::mutex mutex_;
 };

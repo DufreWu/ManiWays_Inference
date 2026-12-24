@@ -114,7 +114,7 @@ C++ 继续保留以下检查：
 
 ## 机器人 HTTP API（9000）
 
-- `GET /state`：返回 `q`、服务器模式、时间戳和运动使能状态。
+- `GET /state`：返回实测 `q`、期望 `q_d`、最后指令 `q_command`、服务器模式、时间戳和运动使能状态。
 - `GET /status` 或 `/health`：返回控制器状态、已执行动作数和运行时间。
 - `POST /validate`：检查 `action`、`duration_s`、`expected_q` 和 `state_id`，不运动。目标关节始终从指定快照计算，并返回权威 `target_q`。
 - `POST /action`（兼容 `/move`）：执行或模拟动作。必须携带 `expected_q`、`state_id` 和 `/validate` 返回的一次性 `command_id`；`read-only`/`dry-run` 只返回校验结果。
@@ -225,7 +225,7 @@ python3 -m robot.robot_server --mode hardware --enable-motion
 ```bash
 cd ManiWays_Inference
 conda activate maniways
-python3 -m jetson.vla_client --steps 3 --instruction "Hold position"
+python3 -m jetson.vla_client --steps 3
 ```
 camera detect
 ```python
@@ -239,21 +239,19 @@ PY
 启用三路真实 ZED：
 
 ```bash
-python3 -m jetson.vla_client --cameras --steps 5 --instruction "Hold position"
+python3 -m jetson.vla_client --cameras --steps 5
 ```
 
 先验证动作但不运动：
 
 ```bash
-python3 -m jetson.vla_client --cameras --dry-run --steps 1 \
-  --instruction "Hold position"
+python3 -m jetson.vla_client --cameras --dry-run --steps 1
 ```
 
 仅在 Panda2018 已处于 hardware/`--enable-motion` 后，物理执行需二次显式确认：
 
 ```bash
-python3 -m jetson.vla_client --cameras --hardware --motion --steps 1 \
-  --instruction "Hold position"
+python3 -m jetson.vla_client --cameras --hardware --motion --steps 1
 ```
 
 即使 Panda2018 是 hardware 模式，Jetson 未传 `--motion` 时也只调用 `/validate`。
@@ -271,9 +269,21 @@ python3 -m jetson.vla_client --local --steps 3
 
 ## VLA 协议与模型
 
-Jetson 继续向 `POST /infer` 发送 `id`、`instruction`、7 关节 `q`、三视角 Base64 JPEG、`camera_metadata` 和两帧 `image_history`。服务返回 1 到 64 个 `joint_delta_rad` 动作以及 `horizon`、`action_interval_s`、`joint_order` 和模型模式。Jetson 校验请求 ID、动作维度、有限值、单关节增量、观察时效和模型动作间隔。
+Jetson 继续向 `POST /infer` 发送 `id`、`instruction`、7 关节 `q`、三视角 Base64 JPEG、`camera_metadata`、`task_id` 和两帧 `image_history`（相隔一个控制周期；任务首帧的历史为 `null`）。`--instruction` 默认取 `config/model.yaml` 的 `instruction`，启动时与推理服务 `GET /status` 核对。服务返回 1 到 64 个 `joint_delta_rad` 动作以及 `horizon`、`action_interval_s`、`joint_order` 和模型模式。Jetson 校验请求 ID、动作维度、有限值、单关节增量、观察时效和模型动作间隔。
 
 A028-K4 的语言、视觉、归一化和检查点约束仍由 `server/vla_model.py` 与 `server/preprocessing.py` 实现；本次重构没有替换模型实现。`config/model.yaml` 默认的 mock 模式不加载 GPU 权重，`rdt` 模式只接受已验证的 ManiWays 专用 runtime。
+
+### 闭环时间线
+
+- 控制器通过 `GET /trajectory/closed-loop-status` 报告已接收/已执行的步数与窗口、剩余时长和已完成的窗口 ID。
+- 剩余时长不大于 `max(closed_loop_prefetch_steps × 周期, 1.25 × 实测延迟)` 且机器人已经开始执行时，才采集下一次观测。
+- 预测以绝对目标保存。交接时丢弃已过期的步，其余目标值不变，再换算为相对队尾的增量。
+- 观测超过 `closed_loop_max_observation_age_s`、回复与请求不符、队列已满或控制器已停止时，不再下发新窗口。
+- 人工确认后会开始新任务，重新取观测并重新推理；确认前的预测只作预览。
+- 轨迹从 `q_d` 起算并检查整条插值曲线。`q_d` 在校验后变化超过 1e-5 rad 时必须重新校验。
+- 闭环尚不支持夹爪：带夹爪列的窗口会被 robot server 拒绝。
+
+`robot/` 的控制器协议已变化，更新后必须在 Panda2018 重新编译 `franka_controller`。
 
 ## 独立单关节运动测试
 

@@ -2,6 +2,8 @@
 # rdt requires a verified ManiWays-specific implementation; a standard RDT runner
 # is intentionally not accepted for this checkpoint.
 mode: pickcube
+# Default client instruction. Must equal the instruction frozen in the checkpoint.
+instruction: Pick up the cube, move it to the green airborne target, and hold it still.
 checkpoint_path: /home/tiers/models/rdt/A033_real_R5/checkpoint-12000
 weights: ema
 # Prefer the second physical NVIDIA GPU (index 1). Set CUDA_VISIBLE_DEVICES
@@ -55,3 +57,6 @@ pickcube:
   # A033 provenance record. Do not reuse the A028 artifact bundled in the source runtime.
   vision_path:
   initial_seed: 0
+  # Reset occurs once per task_id. Set either a prior seed or a fixed style_z.
+  prior_seed:
+  style_z:

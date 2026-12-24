@@ -86,6 +86,7 @@ def plan_chunk(
     acceleration_limit_rad_s2: float,
     low: Sequence[float],
     high: Sequence[float],
+    preserve_timing: bool = False,
 ) -> PlannedTrajectory:
     """Time-scale a target chunk with conservative zero-velocity knots.
 
@@ -152,6 +153,11 @@ def plan_chunk(
         max_velocity / (0.98 * velocity_limit_rad_s),
         math.sqrt(max_acceleration / (0.98 * acceleration_limit_rad_s2)),
     )
+    if time_scale > 1.0 and preserve_timing:
+        raise ValueError(
+            "model action timing is dynamically infeasible at the configured "
+            f"{interval_s:.6f} s interval; time scaling is disabled for model execution"
+        )
     if time_scale > 1.0:
         durations = durations * time_scale
         velocities = velocities / time_scale
@@ -163,14 +169,61 @@ def plan_chunk(
     )
 
 
+def position_extrema(trajectory: PlannedTrajectory) -> tuple[np.ndarray, np.ndarray]:
+    """Exact per-joint minimum and maximum of the quintic curve, not just its knots."""
+    knots = np.vstack((trajectory.start, trajectory.targets))
+    minimum, maximum = knots.min(axis=0), knots.max(axis=0)
+    if trajectory.knot_velocity is None:
+        return minimum, maximum  # rest-to-rest segments are monotonic
+    duration = trajectory.segment_duration_s[:, None]
+    v0 = trajectory.knot_velocity[:-1] * duration
+    v1 = trajectory.knot_velocity[1:] * duration
+    a0 = trajectory.knot_acceleration[:-1] * duration**2
+    a1 = trajectory.knot_acceleration[1:] * duration**2
+    delta = np.diff(knots, axis=0)
+    coefficients = np.stack((
+        6.0 * delta - 3.0 * (v0 + v1) - 0.5 * (a0 - a1),
+        -15.0 * delta + 8.0 * v0 + 7.0 * v1 + 1.5 * a0 - a1,
+        10.0 * delta - 6.0 * v0 - 4.0 * v1 - 1.5 * a0 + 0.5 * a1,
+        0.5 * a0,
+        v0,
+        knots[:-1],
+    ), axis=-1)
+    for joint in range(knots.shape[1]):
+        for polynomial in coefficients[:, joint]:
+            roots = np.roots(np.polyder(polynomial))
+            # Keep nearly real roots: a spurious sample is still on the curve.
+            phases = roots.real[np.abs(roots.imag) < 1e-6]
+            phases = phases[(phases > 0.0) & (phases < 1.0)]
+            if len(phases):
+                values = np.polyval(polynomial, phases)
+                minimum[joint] = min(minimum[joint], values.min())
+                maximum[joint] = max(maximum[joint], values.max())
+    return minimum, maximum
+
+
 def validate_trajectory(
     trajectory: PlannedTrajectory,
     *,
     velocity_limit_rad_s: float,
     acceleration_limit_rad_s2: float,
+    low: Sequence[float] | None = None,
+    high: Sequence[float] | None = None,
     period_s: float = 0.001,
 ) -> None:
-    """Sample the trajectory at 1 kHz and reject limit violations."""
+    """Check the interpolated curve, including positions between the targets."""
+    if (low is None) != (high is None):
+        raise ValueError("low and high must be given together")
+    if low is not None and high is not None:
+        minimum, maximum = position_extrema(trajectory)
+        outside = np.flatnonzero((minimum < np.asarray(low)) | (maximum > np.asarray(high)))
+        if len(outside):
+            joint = int(outside[0])
+            raise ValueError(
+                "interpolated trajectory is outside joint limits: "
+                f"J{joint + 1} spans [{minimum[joint]:.9f}, {maximum[joint]:.9f}] "
+                f"range=[{low[joint]:.6f}, {high[joint]:.6f}]"
+            )
     if period_s <= 0 or not math.isfinite(period_s):
         raise ValueError("period_s must be finite and positive")
     if trajectory.duration_s == 0:

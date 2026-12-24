@@ -19,7 +19,7 @@ class StandardRDTModel:
     """Run standard RDT with the A033 robot contract for offline comparison."""
 
     mode = "standard-rdt-1b"
-    action_semantics = "joint_delta_rad"
+    action_semantics = "joint_delta_rad_plus_gripper"
     horizon = 64
     action_step_s = 0.05
 
@@ -128,6 +128,11 @@ class StandardRDTModel:
         pixels = []
         for frame in frames:
             for name in ("front", "wrist", "left"):
+                if frame is None:  # missing history: training-time mean image
+                    pixels.append(self.processor.preprocess(
+                        Image.new("RGB", (width, height), background),
+                        return_tensors="pt")["pixel_values"][0])
+                    continue
                 image = np.asarray(frame[name])
                 if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
                     raise ValueError(f"invalid RGB camera frame: {name}")
@@ -181,4 +186,4 @@ class StandardRDTModel:
         for index, target in enumerate(actions[:, :7]):
             deltas[index] = target - previous
             previous = target
-        return deltas.tolist()
+        return np.column_stack((deltas, actions[:, 7])).tolist()

@@ -15,5 +15,5 @@ fps: 30
 depth_mode: NONE
 jpeg_quality: 85
 # Synthetic mode uses these dimensions when --cameras is not enabled.
-width: 640
-height: 480
+width: 1280
+height: 720

@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from robot.trajectory_planner import absolute_targets, plan_chunk, validate_trajectory
+from robot.trajectory_planner import absolute_targets, plan_chunk, position_extrema, validate_trajectory
 
 
 class TrajectoryPlannerTest(unittest.TestCase):
@@ -32,6 +32,19 @@ class TrajectoryPlannerTest(unittest.TestCase):
         np.testing.assert_allclose(final, targets[-1])
         np.testing.assert_allclose(final_velocity, 0, atol=1e-12)
         np.testing.assert_allclose(final_acceleration, 0, atol=1e-12)
+
+    def test_native_timing_rejects_required_time_scaling(self):
+        with self.assertRaisesRegex(ValueError, "timing is dynamically infeasible"):
+            plan_chunk(
+                np.zeros(7),
+                [[0.35, 0, 0, 0, 0, 0, 0]],
+                interval_s=0.05,
+                velocity_limit_rad_s=0.9,
+                acceleration_limit_rad_s2=0.9,
+                low=self.LOW,
+                high=self.HIGH,
+                preserve_timing=True,
+            )
 
     def test_chunk_targets_and_absolute_delta_conversion(self):
         start = np.arange(7, dtype=float) * 0.01
@@ -89,6 +102,22 @@ class TrajectoryPlannerTest(unittest.TestCase):
             velocity_limit_rad_s=0.9,
             acceleration_limit_rad_s2=0.9,
         )
+
+    def test_rejects_interpolation_overshoot_between_legal_targets(self):
+        targets = np.zeros((4, 7))
+        targets[:, 0] = [0.96, 1.0, 1.0, 0.96]
+        limits = dict(velocity_limit_rad_s=0.9, acceleration_limit_rad_s2=0.9)
+        trajectory = plan_chunk(
+            [0.92] + [0.0] * 6, targets, interval_s=0.05, low=self.LOW, high=self.HIGH, **limits)
+        self.assertLessEqual(trajectory.targets.max(), 1.0)
+        _, maximum = position_extrema(trajectory)
+        dense = max(trajectory.sample(time)[0][0]
+                    for time in np.linspace(0, trajectory.duration_s, 5001))
+        self.assertGreater(dense, 1.0)
+        self.assertGreaterEqual(maximum[0], dense)
+        self.assertAlmostEqual(maximum[0], dense, places=7)
+        with self.assertRaisesRegex(ValueError, "interpolated trajectory is outside"):
+            validate_trajectory(trajectory, low=self.LOW, high=self.HIGH, **limits)
 
     def test_rejects_nonfinite_and_out_of_range_targets(self):
         with self.assertRaises(ValueError):

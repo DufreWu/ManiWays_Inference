@@ -19,8 +19,33 @@ from .trajectory_planner import absolute_targets, plan_chunk, validate_trajector
 MODES = ("mock", "read-only", "dry-run", "hardware")
 
 
+# Must match kPlannedStartTolerance in franka_controller.cpp.
+PLANNED_START_TOLERANCE_RAD = 1e-5
+
+
 class SafetyError(ValueError):
     pass
+
+
+def split_model_action(action):
+    if not isinstance(action, list) or len(action) not in (7, 8):
+        raise SafetyError("model action must contain seven joints and optional gripper command")
+    arm = joints(action[:7])
+    gripper = None if len(action) == 7 else action[7]
+    if gripper is not None and (
+        type(gripper) not in (int, float)
+        or not math.isfinite(gripper)
+        or not -1.0 <= gripper <= 1.0
+    ):
+        raise SafetyError("normalized gripper command must be finite and within [-1, 1]")
+    return arm, None if gripper is None else float(gripper)
+
+
+def split_model_actions(actions):
+    if not isinstance(actions, list) or not 1 <= len(actions) <= 64:
+        raise SafetyError("trajectory chunk must contain 1 to 64 actions")
+    split = [split_model_action(action) for action in actions]
+    return [arm for arm, _ in split], [gripper for _, gripper in split]
 
 
 def validate_limits(q, action, duration, cfg, *, hardware=False):
@@ -80,8 +105,37 @@ class ControllerBridge:
             )
         return line
 
+    def robot_state(self):
+        """Return measured q, desired q_d and the last command as separate vectors."""
+        line = self._request("state")
+        if line.startswith("error "):
+            raise RuntimeError(f"closed-loop controller failed: {line[6:]}")
+        values = list(map(float, line.split()))
+        if len(values) != 21:
+            raise RuntimeError(
+                f"controller returned {len(values)} state values, expected 21; "
+                "rebuild franka_controller"
+            )
+        return {"q": joints(values[:7]), "q_d": joints(values[7:14]),
+                "q_command": joints(values[14:])}
+
     def state(self):
-        return joints(list(map(float, self._request("state").split())))
+        return self.robot_state()["q"]
+
+    def gripper_state(self):
+        values = self._request("gripper-state").split()
+        if len(values) != 2 or values[1] not in ("0", "1"):
+            raise RuntimeError(f"controller returned invalid gripper state: {' '.join(values)}")
+        width = float(values[0])
+        if not math.isfinite(width):
+            raise RuntimeError("controller returned non-finite gripper width")
+        return width / 2.0, values[1] == "1"
+
+    def gripper(self, normalized_command):
+        line = self._request(f"gripper {float(normalized_command):.17g}")
+        if line not in ("open", "grasped", "grasp-failed"):
+            raise RuntimeError(f"controller rejected gripper action: {line}")
+        return line
 
     def move(self, action, _duration):
         line = self._request("move " + " ".join(map(str, action)))
@@ -93,7 +147,7 @@ class ControllerBridge:
         durations = plan["chunk_durations"]
         velocities = plan["chunk_velocities"]
         accelerations = plan["chunk_accelerations"]
-        values = [str(len(targets))]
+        values = [*map(str, joints(plan["chunk_start"])), str(len(targets))]
         for index, target in enumerate(targets):
             segment = [durations[index], *target,
                        *velocities[index], *velocities[index + 1],
@@ -128,11 +182,15 @@ class ControllerBridge:
         line = self._request("closed-loop-status")
         if line.startswith("error "):
             raise RuntimeError(f"closed-loop controller failed: {line[6:]}")
-        if line.startswith("active "):
-            return {"state": "active", "depth": int(line.split()[1])}
-        if line in ("completed", "idle"):
-            return {"state": line, "depth": 0}
-        raise RuntimeError(f"controller returned invalid closed-loop status: {line}")
+        fields = line.split()
+        if len(fields) != 8 or fields[0] not in ("active", "completed", "idle"):
+            raise RuntimeError(f"controller returned invalid closed-loop status: {line}")
+        return {
+            "state": fields[0], "depth": int(fields[1]), "capacity": int(fields[2]),
+            "accepted_windows": int(fields[3]), "completed_windows": int(fields[4]),
+            "accepted_steps": int(fields[5]), "executed_steps": float(fields[6]),
+            "remaining_s": float(fields[7]),
+        }
 
     def clear_trajectory_queue(self):
         line = self._request("queue-clear")
@@ -167,14 +225,18 @@ class RobotBackend:
         self.enable_hardware_closed_loop = enable_hardware_closed_loop
         self.q = list(cfg.get("initial_q", [0.0, 0.0, 0.0, -1.5, 0.0, 1.5, 0.0]))
         joints(self.q)
+        self.q_d = list(self.q)
+        self.q_command = list(self.q)
+        self.gripper_position_m = float(cfg.get("gripper_initial_position_m", 0.04))
+        self.gripper_is_grasped = False
         self.lock = threading.Lock()
         self.controller = None
         if mode in ("read-only", "hardware"):
             self.controller = ControllerBridge(Path(executable), robot_ip, cfg)
-            self.q = self.controller.state()
+            self._read_controller()
         elif mode == "mock" and executable:
             self.controller = ControllerBridge(Path(executable), robot_ip, cfg, mode="sim")
-            self.q = self.controller.state()
+            self._read_controller()
         self.started_at = time.time()
         self.actions_executed = 0
         self.last_action_at = None
@@ -186,6 +248,44 @@ class RobotBackend:
         self._simulator_queue_segments = 0
         self._simulator_queue_durations = deque()
         self._simulator_queue_consume_active = False
+        self._queue_window_ids = []
+
+    def _read_controller(self):
+        reader = getattr(self.controller, "robot_state", None)
+        if callable(reader):
+            measured = reader()
+            self.q, self.q_d = measured["q"], measured["q_d"]
+            self.q_command = measured["q_command"]
+        else:
+            self.q = self.controller.state()
+            self.q_d = self.q_command = list(self.q)
+
+    def _set_mock_position(self, q):
+        self.q, self.q_d, self.q_command = list(q), list(q), list(q)
+
+    def _plan(self, start, targets, interval_s, *, hardware, velocity=None, acceleration=None):
+        """Plan and check exactly the curve the controller will interpolate."""
+        velocity = float(self.cfg["max_velocity_rad_s"] if velocity is None else velocity)
+        acceleration = float(
+            self.cfg["max_acceleration_rad_s2"] if acceleration is None else acceleration)
+        low = self.cfg["hardware_min" if hardware else "sim_min"]
+        high = self.cfg["hardware_max" if hardware else "sim_max"]
+        planned = plan_chunk(
+            start, targets, interval_s=float(interval_s),
+            velocity_limit_rad_s=velocity, acceleration_limit_rad_s2=acceleration,
+            low=low, high=high,
+            preserve_timing=bool(self.cfg.get("preserve_model_timing", True)),
+        )
+        validate_trajectory(
+            planned, velocity_limit_rad_s=velocity, acceleration_limit_rad_s2=acceleration,
+            low=low, high=high,
+        )
+        return planned
+
+    def _check_interval(self, interval_s):
+        if not math.isclose(float(interval_s), float(self.cfg["model_action_interval_s"]),
+                            rel_tol=0.01, abs_tol=1e-6):
+            raise SafetyError("trajectory interval disagrees with model configuration")
 
     def close(self):
         if self.controller:
@@ -196,6 +296,11 @@ class RobotBackend:
         state_id = str(self._state_sequence)
         snapshot = {
             "q": list(q),
+            "q_d": list(self.q_d),
+            "q_command": list(self.q_command),
+            "gripper_position_m": float(self.gripper_position_m),
+            "gripper_width_m": float(self.gripper_position_m) * 2.0,
+            "gripper_is_grasped": bool(self.gripper_is_grasped),
             "mode": self.mode,
             "motion_enabled": self.mode == "hardware" and self.enable_motion,
             "timestamp": time.time(),
@@ -228,8 +333,16 @@ class RobotBackend:
     def state(self):
         with self.lock:
             if self.controller:
-                self.q = self.controller.state()
-            return self._remember_state(self.q)
+                self._read_controller()
+                # Read next to q: the gripper query below can take much longer.
+                progress = self._closed_loop_progress() if self._queue_window_ids else None
+                gripper_state = getattr(self.controller, "gripper_state", None)
+                if callable(gripper_state):
+                    self.gripper_position_m, self.gripper_is_grasped = gripper_state()
+            result = self._remember_state(self.q)
+            if self.controller and progress is not None:
+                result["closed_loop"] = progress
+            return result
 
     def status(self):
         with self.lock:
@@ -304,7 +417,7 @@ class RobotBackend:
             if hardware and duration != float(self.cfg["trajectory_duration_s"]):
                 raise SafetyError("hardware controller duration is fixed at trajectory_duration_s")
             if self.controller:
-                self.q = self.controller.state()
+                self._read_controller()
             if expected_q is not None:
                 if any(abs(a - b) > float(self.cfg["expected_state_tolerance_rad"])
                        for a, b in zip(self.q, joints(expected_q))):
@@ -320,9 +433,9 @@ class RobotBackend:
                         "target_q": target, "mode": self.mode}
             if self.mode == "hardware":
                 self.controller.move(action, duration)
-                self.q = self.controller.state()
+                self._read_controller()
             else:
-                self.q = target
+                self._set_mock_position(target)
             self.actions_executed += 1
             self.last_action_at = time.monotonic()
             return {"executed": True, "valid": True, "q": list(self.q),
@@ -332,33 +445,21 @@ class RobotBackend:
         with self.lock:
             if state_id is None or expected_q is None:
                 raise SafetyError("trajectory validation requires expected_q and state_id")
-            if not isinstance(actions, list) or not 1 <= len(actions) <= 64:
-                raise SafetyError("trajectory chunk must contain 1 to 64 actions")
+            arm_actions, gripper_commands = split_model_actions(actions)
             snapshot = self._snapshot(state_id, expected_q)
-            if not math.isclose(float(interval_s), float(self.cfg["model_action_interval_s"]),
-                                rel_tol=0.01, abs_tol=1e-6):
-                raise SafetyError("trajectory interval disagrees with model configuration")
-            checked = [joints(action) for action in actions]
+            self._check_interval(interval_s)
+            checked = [joints(action) for action in arm_actions]
             targets = absolute_targets(snapshot["q"], checked)
             hardware = self.mode in ("read-only", "hardware")
-            low = self.cfg["hardware_min" if hardware else "sim_min"]
-            high = self.cfg["hardware_max" if hardware else "sim_max"]
-            planned = plan_chunk(
-                snapshot["q"], targets,
-                interval_s=float(interval_s),
-                velocity_limit_rad_s=float(self.cfg["max_velocity_rad_s"]),
-                acceleration_limit_rad_s2=float(self.cfg["max_acceleration_rad_s2"]),
-                low=low, high=high,
-            )
-            validate_trajectory(
-                planned,
-                velocity_limit_rad_s=float(self.cfg["max_velocity_rad_s"]),
-                acceleration_limit_rad_s2=float(self.cfg["max_acceleration_rad_s2"]),
-            )
+            # Targets are relative to the measured q; the controller interpolates
+            # from q_d, so that is where the checked curve has to start.
+            planned = self._plan(snapshot["q_d"], targets, interval_s, hardware=hardware)
             command_id = uuid.uuid4().hex
             self._validated_commands[command_id] = {
                 "chunk_actions": checked,
+                "chunk_gripper_commands": gripper_commands,
                 "chunk_interval": float(interval_s),
+                "chunk_start": planned.start.tolist(),
                 "chunk_targets": planned.targets.tolist(),
                 "chunk_durations": planned.segment_duration_s.tolist(),
                 "chunk_velocities": planned.knot_velocity.tolist(),
@@ -382,6 +483,37 @@ class RobotBackend:
                 "command_id": command_id,
             }
 
+    def _execute_gripper(self, commands):
+        commands = [value for value in commands if value is not None]
+        if not commands:
+            return None
+        command = commands[-1]
+        close_threshold = float(self.cfg.get("gripper_close_threshold", -0.25))
+        open_threshold = float(self.cfg.get("gripper_open_threshold", 0.25))
+        if command <= close_threshold:
+            target = "close"
+        elif command >= open_threshold:
+            target = "open"
+        else:
+            return {"action": "hold", "command": command, "confirmed": True}
+        if self.mode in ("read-only", "dry-run"):
+            return {"action": target, "command": command, "confirmed": False, "executed": False}
+        if self.controller:
+            outcome = self.controller.gripper(command)
+            self.gripper_position_m, self.gripper_is_grasped = self.controller.gripper_state()
+            if target == "close" and outcome != "grasped":
+                raise SafetyError(f"gripper grasp was not confirmed: {outcome}")
+            return {"action": target, "command": command, "confirmed": True,
+                    "executed": True, "controller_result": outcome}
+        open_position = float(self.cfg.get("gripper_open_position_m", 0.04))
+        if target == "open":
+            self.gripper_position_m = open_position
+            self.gripper_is_grasped = False
+        else:
+            self.gripper_position_m = 0.0
+            self.gripper_is_grasped = True
+        return {"action": target, "command": command, "confirmed": True, "executed": True}
+
     def execute_chunk(self, actions, interval_s, expected_q=None, state_id=None, command_id=None):
         with self.lock:
             if not command_id or not state_id or expected_q is None:
@@ -394,8 +526,9 @@ class RobotBackend:
             if time.monotonic() - command["issued_mono"] > float(self.cfg["max_age_s"]):
                 self._validated_commands.pop(command_id, None)
                 raise SafetyError("validated robot command is stale")
-            checked = [joints(action) for action in actions]
+            checked, gripper_commands = split_model_actions(actions)
             if (command.get("chunk_actions") != checked
+                    or command.get("chunk_gripper_commands") != gripper_commands
                     or command.get("chunk_interval") != float(interval_s)
                     or command["state_id"] != str(state_id)):
                 raise SafetyError("trajectory differs from validated command")
@@ -419,12 +552,12 @@ class RobotBackend:
             elif self.mode == "mock":
                 if self.controller:
                     self.controller.trajectory(command)
-                    self.q = self.controller.state()
+                    self._read_controller()
                     if any(abs(a - b) > float(self.cfg["expected_state_tolerance_rad"])
                            for a, b in zip(self.q, command["chunk_targets"][-1])):
                         raise SafetyError("simulator trajectory end state differs from validated target")
                 else:
-                    self.q = list(command["chunk_targets"][-1])
+                    self._set_mock_position(command["chunk_targets"][-1])
                 result = {
                     "executed": True, "valid": True, "q": list(self.q),
                     "target_q": list(self.q), "duration_s": command["chunk_duration"],
@@ -449,33 +582,36 @@ class RobotBackend:
                 if is_model_chunk:
                     v = float(self.cfg["max_velocity_rad_s"])
                     a = float(self.cfg["max_acceleration_rad_s2"])
-                planned = plan_chunk(
-                    snapshot["q"], command["chunk_targets"],
-                    interval_s=float(command["chunk_interval"]),
-                    velocity_limit_rad_s=v,
-                    acceleration_limit_rad_s2=a,
-                    low=self.cfg["hardware_min"], high=self.cfg["hardware_max"],
+                planned = self._plan(
+                    command["chunk_start"], command["chunk_targets"],
+                    command["chunk_interval"], hardware=True, velocity=v, acceleration=a,
                 )
                 if planned.duration_s > float(self.cfg["trajectory_duration_max_s"]):
-                    maximum_duration = float(self.cfg.get("model_chunk_max_duration_s", self.cfg["trajectory_duration_max_s"])
-                                             ) if is_model_chunk else float(self.cfg["trajectory_duration_max_s"])
+                    maximum_duration = float(self.cfg.get(
+                        "model_chunk_max_duration_s", self.cfg["trajectory_duration_max_s"]
+                    )) if is_model_chunk else float(self.cfg["trajectory_duration_max_s"])
                     if planned.duration_s > maximum_duration:
                         raise SafetyError("hardware trajectory exceeds maximum duration")
                 if self.controller is None:
                     raise SafetyError("hardware trajectory controller unavailable")
-                self.q = self.controller.state()
+                self._read_controller()
                 if any(abs(x-y) > float(self.cfg["expected_state_tolerance_rad"])
                        for x, y in zip(self.q, snapshot["q"])):
                     raise SafetyError("robot state changed before trajectory execution")
+                if any(abs(x-y) > PLANNED_START_TOLERANCE_RAD
+                       for x, y in zip(self.q_d, command["chunk_start"])):
+                    raise SafetyError(
+                        "desired joint position changed since validation; validate again")
                 safe_command = dict(command)
                 safe_command.update(
+                    chunk_start=planned.start.tolist(),
                     chunk_targets=planned.targets.tolist(),
                     chunk_durations=planned.segment_duration_s.tolist(),
                     chunk_velocities=planned.knot_velocity.tolist(),
                     chunk_accelerations=planned.knot_acceleration.tolist(),
                 )
                 self.controller.trajectory(safe_command)
-                self.q = self.controller.state()
+                self._read_controller()
                 if any(abs(x-y) > float(self.cfg["expected_state_tolerance_rad"])
                        for x, y in zip(self.q, planned.targets[-1])):
                     raise SafetyError("hardware trajectory end state differs from validated target")
@@ -488,44 +624,55 @@ class RobotBackend:
             self._consumed_commands[command_id] = time.monotonic()
             while len(self._consumed_commands) > 512:
                 self._consumed_commands.popitem(last=False)
+            gripper_result = self._execute_gripper(command.get("chunk_gripper_commands", []))
+            if gripper_result is not None:
+                result["gripper_result"] = gripper_result
+                result["gripper_position_m"] = self.gripper_position_m
+                result["gripper_is_grasped"] = self.gripper_is_grasped
             if result["executed"]:
                 self.actions_executed += 1
                 self.last_action_at = time.monotonic()
             return result
 
-    def queue_chunk(self, actions, interval_s, expected_q):
+    def queue_chunk(self, actions, interval_s, expected_q, window_id=None):
+        """Append one window. Its targets are expected_q plus the accumulated deltas.
+
+        For the first window expected_q is the measured position the prediction was
+        based on; for later windows it must be the endpoint of the queued trajectory.
+        """
         with self.lock:
             hardware = self.mode == "hardware"
             if hardware and not (self.enable_motion and self.enable_hardware_closed_loop):
                 raise SafetyError("hardware closed-loop execution is not enabled")
             if self.mode not in ("mock", "hardware") or self.controller is None:
                 raise SafetyError("closed-loop trajectory queue requires simulator or gated hardware")
-            start = joints(expected_q)
-            tolerance = float(self.cfg["expected_state_tolerance_rad"])
-            if hardware and self._simulator_queue_segments == 0:
-                status = self.controller.closed_loop_status()
-                if status["state"] != "idle":
+            self._check_interval(interval_s)
+            expected = joints(expected_q)
+            window_id = uuid.uuid4().hex if window_id is None else str(window_id)
+            if window_id in self._queue_window_ids:
+                raise SafetyError("duplicate closed-loop window rejected")
+            if not self._queue_window_ids:
+                if hardware and self.controller.closed_loop_status()["state"] != "idle":
                     raise SafetyError("hardware closed-loop controller is not idle")
-                observed = self.controller.state()
-                if any(abs(a - b) > tolerance for a, b in zip(start, observed)):
-                    raise SafetyError("robot state changed before hardware closed-loop start")
-                self._simulator_queue_endpoint = list(observed)
-                start = list(observed)
-            if any(abs(a - b) > tolerance for a, b in zip(start, self._simulator_queue_endpoint)):
-                raise SafetyError("queued window does not continue from the simulator endpoint")
-            checked = [joints(action) for action in actions]
-            planned = plan_chunk(
-                start, absolute_targets(start, checked), interval_s=float(interval_s),
-                velocity_limit_rad_s=float(self.cfg["max_velocity_rad_s"]),
-                acceleration_limit_rad_s2=float(self.cfg["max_acceleration_rad_s2"]),
-                low=self.cfg["hardware_min" if hardware else "sim_min"],
-                high=self.cfg["hardware_max" if hardware else "sim_max"],
-            )
-            validate_trajectory(
-                planned,
-                velocity_limit_rad_s=float(self.cfg["max_velocity_rad_s"]),
-                acceleration_limit_rad_s2=float(self.cfg["max_acceleration_rad_s2"]),
-            )
+                self._read_controller()
+                tolerance = float(self.cfg["expected_state_tolerance_rad"])
+                if any(abs(a - b) > tolerance for a, b in zip(expected, self.q)):
+                    raise SafetyError("robot state changed before closed-loop start")
+                start = list(self.q_d)
+            else:
+                start = list(self._simulator_queue_endpoint)
+                if any(abs(a - b) > 1e-9 for a, b in zip(expected, start)):
+                    raise SafetyError("queued window does not continue from the queued endpoint")
+            checked, gripper_commands = split_model_actions(actions)
+            if any(command is not None for command in gripper_commands):
+                raise SafetyError(
+                    "closed-loop gripper timing is not implemented; execute a gripper chunk synchronously"
+                )
+            planned = self._plan(
+                start, absolute_targets(expected, checked), interval_s, hardware=hardware)
+            if planned.duration_s > float(self.cfg.get(
+                    "model_chunk_max_duration_s", self.cfg["trajectory_duration_max_s"])):
+                raise SafetyError("queued window exceeds maximum duration")
             command = {
                 "chunk_targets": planned.targets.tolist(),
                 "chunk_durations": planned.segment_duration_s.tolist(),
@@ -537,23 +684,35 @@ class RobotBackend:
                 if status["state"] not in ("idle", "active"):
                     raise SafetyError("hardware closed-loop controller has already stopped")
             depth = self.controller.queue_trajectory(command, start)
+            self._queue_window_ids.append(window_id)
             self._simulator_queue_endpoint = planned.targets[-1].tolist()
             self._simulator_queue_segments += len(checked)
             if not hardware:
                 self._simulator_queue_durations.extend(planned.segment_duration_s.tolist())
             return {
                 "queued": True, "depth": depth, "segments": len(checked),
+                "window_id": window_id,
+                "accepted_windows": len(self._queue_window_ids),
                 "target_q": self._simulator_queue_endpoint,
                 "duration_s": planned.duration_s,
             }
 
+    def _closed_loop_progress(self):
+        result = self.controller.closed_loop_status()
+        if self.mode == "mock":
+            # The simulator has no realtime thread; derive the state from its queue.
+            if result["accepted_windows"]:
+                result["state"] = ("active" if self._simulator_queue_segments else "completed")
+            result["remaining_s"] /= float(self.cfg.get("_simulator_time_scale", 1.0))
+        result["completed_window_ids"] = self._queue_window_ids[:result["completed_windows"]]
+        result["endpoint_q"] = list(self._simulator_queue_endpoint)
+        return result
+
     def closed_loop_status(self):
         with self.lock:
-            if self.mode != "hardware" or self.controller is None:
-                raise SafetyError("hardware closed-loop status is unavailable")
-            result = self.controller.closed_loop_status()
-            result["endpoint_q"] = list(self._simulator_queue_endpoint)
-            return result
+            if self.mode not in ("mock", "hardware") or self.controller is None:
+                raise SafetyError("closed-loop status is unavailable")
+            return self._closed_loop_progress()
 
     def next_queued_segment(self):
         with self.lock:
@@ -570,7 +729,7 @@ class RobotBackend:
                 self.controller.next_queued_segment()
                 self._simulator_queue_durations.popleft()
                 self._simulator_queue_segments -= 1
-                self.q = self.controller.state()
+                self._read_controller()
                 return {"executed": True, "q": list(self.q),
                         "remaining_segments": self._simulator_queue_segments,
                         "duration_s": duration_s}
@@ -636,7 +795,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/trajectory/queue":
                 return self._json(200, self.server.backend.queue_chunk(
                     body["actions"], float(body["action_interval_s"]),
-                    body["expected_q"]))
+                    body["expected_q"], body.get("window_id")))
             if self.path == "/trajectory/queue-next":
                 return self._json(200, self.server.backend.next_queued_segment())
             self._json(404, {"error": "unknown endpoint"})

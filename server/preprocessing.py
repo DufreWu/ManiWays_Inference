@@ -46,7 +46,9 @@ def preprocess(obs):
     if history_encoded is not None:
         if not isinstance(history_encoded, list) or len(history_encoded) != 2:
             raise ValueError("image_history must contain two frames")
-        image_history = [_decode_images(frame) for frame in history_encoded]
+        # A null oldest frame means "no history yet", as at the start of a task.
+        image_history = [None if frame is None else _decode_images(frame)
+                         for frame in history_encoded]
         if history_encoded[-1] != obs["images"]:
             raise ValueError("current images must equal the newest image_history frame")
 

@@ -1,6 +1,8 @@
 #include "trajectory_queue.hpp"
+#undef NDEBUG  // keep assertions active in optimized builds
 #include <cassert>
 #include <stdexcept>
+#include <thread>
 
 int main() {
     TrajectorySegment segment{};
@@ -34,5 +36,42 @@ int main() {
     try { continuity.append({segment}, start); }
     catch (const std::runtime_error&) { bad_start = true; }
     assert(bad_start);
+
+    // Appending while the last segment executes: nothing is pending, the tail is
+    // still authoritative and the window must be executed.
+    TrajectoryQueue handoff(2);
+    handoff.append({segment}, start);
+    assert(handoff.advance_or_close());
+    assert(handoff.empty() && handoff.has_tail());
+    auto progress = handoff.progress();
+    assert(progress.accepted_windows == 1 && progress.completed_windows == 0);
+    assert(progress.remaining_s == 0.05);
+    handoff.append({segment, segment}, segment.target);
+    assert(handoff.advance_or_close());
+    assert(handoff.progress().completed_windows == 1);
+    assert(handoff.advance_or_close());
+    assert(handoff.progress().completed_windows == 1);
+    assert(!handoff.advance_or_close());
+    progress = handoff.progress();
+    assert(progress.closed && progress.completed_windows == 2);
+    assert(progress.completed_segments == 3 && progress.remaining_s == 0.);
+    bool closed = false;
+    try { handoff.append({segment}, segment.target); }
+    catch (const std::runtime_error&) { closed = true; }
+    assert(closed);
+
+    // Every accepted window is executed, whichever side wins the closing race.
+    for (int round = 0; round < 2000; ++round) {
+        TrajectoryQueue race(2);
+        race.append({segment}, start);
+        std::size_t executed = 0;
+        std::thread controller([&] { while (race.advance_or_close()) ++executed; });
+        std::size_t accepted = 1;
+        try { race.append({segment}, segment.target); ++accepted; }
+        catch (const std::runtime_error&) {}
+        controller.join();
+        assert(executed == accepted);
+        assert(race.progress().completed_windows == accepted);
+    }
     return 0;
 }

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
 from typing import Any
 
 from common import VIEWS
@@ -19,17 +18,14 @@ class CameraDashboardService:
         self.cameras = cameras or Cameras(cfg, live)
         self.live = bool(live or cameras and cameras.streams)
         self.lock = threading.Lock()
-        self.image_history = deque(maxlen=2)
 
     def observation_frames(self):
         with self.lock:
             images = self.cameras.capture()
             metadata = dict(self.cameras.last_capture_metadata)
-            self.image_history.append(dict(images))
-            history = list(self.image_history)
-        if len(history) == 1:
-            history = [history[0], history[0]]
-        return images, metadata, history
+        # A dashboard request is a one-shot preview. The previous snapshot has an
+        # arbitrary age, so the history is reported as missing.
+        return images, metadata, [None, images]
 
     def snapshot(self) -> dict[str, Any]:
         images, metadata, _ = self.observation_frames()

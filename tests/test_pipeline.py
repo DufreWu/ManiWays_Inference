@@ -1,4 +1,5 @@
 import base64
+import io
 from http.server import HTTPServer
 import json
 from pathlib import Path
@@ -7,7 +8,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 import cv2
 import numpy as np
@@ -16,7 +17,10 @@ from common import ROOT, config
 from jetson.action_buffer import ActionBuffer
 from jetson.camera_capture import Cameras
 from jetson.action_test import request_mock_action
-from jetson.observation_manager import observe
+from jetson import vla_client
+from jetson.observation_manager import capture_pair, observe, require_live_cameras
+from jetson.vla_client import TaskSession, infer
+from jetson.maniways_h64_adapter import native_h64_actions
 from jetson.robot_client import RobotClient, RobotClientError
 from robot.robot_server import RobotBackend, create_server as create_robot_server
 from robot.motion_test import run_motion_test
@@ -57,6 +61,11 @@ class Pipeline(unittest.TestCase):
         reply["actions"] = [[0.0] * 7] * 64
         reply["action_interval_s"] = cfg["model_action_interval_s"]
         self.assertEqual(len(ActionBuffer(reply, "a", time.monotonic(), cfg).queue), 64)
+        reply["type"] = "joint_delta_rad_plus_gripper"
+        reply["actions"] = [[0.0] * 7 + [-1.0]]
+        buffer = ActionBuffer(reply, "a", time.monotonic(), cfg)
+        self.assertEqual(buffer.pop(), [0.0] * 7)
+        self.assertEqual(buffer.gripper_commands, [-1.0])
 
     def test_mock_model(self):
         actions = create_model({"mode": "mock"}).predict({}, [0] * 7, "x")
@@ -64,6 +73,13 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(len(actions[0]), 7)
         self.assertTrue(all(np.isfinite(actions[0])))
         self.assertLessEqual(max(map(abs, actions[0])), config("robot")["max_delta_rad"])
+
+    def test_native_h64_adapter_preserves_chunk(self):
+        actions = [[0.0] * 8 for _ in range(64)]
+        reply = {"horizon": 64, "action_interval_s": 0.05, "actions": actions}
+        self.assertIs(native_h64_actions(reply), actions)
+        with self.assertRaises(ValueError):
+            native_h64_actions({**reply, "action_interval_s": 0.1})
 
     def test_preprocess_history_and_gripper(self):
         images = self.encoded_images()
@@ -176,6 +192,35 @@ class Pipeline(unittest.TestCase):
             server.server_close()
             backend.close()
 
+    def test_robot_chunk_executes_and_confirms_gripper(self):
+        cfg = config("robot")
+        backend = RobotBackend("mock", cfg)
+        state = backend.state()
+        close = [[0.0001] + [0.0] * 6 + [-1.0]]
+        validated = backend.validate_chunk(
+            close, cfg["model_action_interval_s"], state["q"], state["state_id"]
+        )
+        result = backend.execute_chunk(
+            close, cfg["model_action_interval_s"], state["q"], state["state_id"],
+            validated["command_id"]
+        )
+        self.assertTrue(result["gripper_result"]["confirmed"])
+        measured = backend.state()
+        self.assertTrue(measured["gripper_is_grasped"])
+        self.assertEqual(measured["gripper_position_m"], 0.0)
+
+        opened = [[0.0] * 7 + [1.0]]
+        validated = backend.validate_chunk(
+            opened, cfg["model_action_interval_s"], measured["q"], measured["state_id"]
+        )
+        backend.execute_chunk(
+            opened, cfg["model_action_interval_s"], measured["q"], measured["state_id"],
+            validated["command_id"]
+        )
+        released = backend.state()
+        self.assertFalse(released["gripper_is_grasped"])
+        self.assertEqual(released["gripper_position_m"], cfg["gripper_open_position_m"])
+
     def test_distributed_mock_pipeline(self):
         robot_cfg = config("robot")
         robot_backend = RobotBackend("mock", robot_cfg)
@@ -189,9 +234,8 @@ class Pipeline(unittest.TestCase):
         try:
             robot = RobotClient("127.0.0.1", robot_server.server_port)
             cameras = Cameras(config("camera"), False)
-            started, observation = observe(cameras, robot, "Hold position")
-            images = observation["images"]
-            observation["image_history"] = [images, images]
+            started, observation, _ = observe(cameras, robot, "Hold position")
+            self.assertIsNone(observation["image_history"][0])
             request = Request(
                 f"http://127.0.0.1:{inference_server.server_port}/infer",
                 json.dumps(observation).encode(),
@@ -289,12 +333,12 @@ class Pipeline(unittest.TestCase):
             )
             client.execute(
                 action, cfg["trajectory_duration_s"], state["q"],
-                state["id"], validated["command_id"],
+                state["state_id"], validated["command_id"],
             )
             with self.assertRaises(RobotClientError) as error:
                 client.execute(
                     action, cfg["trajectory_duration_s"], state["q"],
-                    state["id"], validated["command_id"],
+                    state["state_id"], validated["command_id"],
                 )
             self.assertIn("duplicate", str(error.exception))
             self.assertEqual(client.status()["actions_executed"], 1)
@@ -398,10 +442,12 @@ class Pipeline(unittest.TestCase):
 
             def __init__(self):
                 self.reset_seed = None
+                self.reset_count = 0
                 self.call = None
 
-            def reset(self, seed):
+            def reset(self, seed, **kwargs):
                 self.reset_seed = seed
+                self.reset_count += 1
 
             def predict(self, qpos, previous, current):
                 self.call = (np.array(qpos), previous, current)
@@ -417,9 +463,9 @@ class Pipeline(unittest.TestCase):
                 "initial_seed": 7,
             })
         frame = {
-            "front": np.full((2, 3, 3), 1, dtype=np.uint8),
-            "left": np.full((2, 3, 3), 2, dtype=np.uint8),
-            "wrist": np.full((2, 3, 3), 3, dtype=np.uint8),
+            "front": np.full((4, 4, 3), 1, dtype=np.uint8),
+            "left": np.full((4, 4, 3), 2, dtype=np.uint8),
+            "wrist": np.full((4, 4, 3), 3, dtype=np.uint8),
         }
         output = model.predict(
             frame,
@@ -434,8 +480,194 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(fake.call[2]["external"].shape, (4, 4, 3))
         self.assertEqual(fake.call[2]["external_top"][0, 0, 0], 2)
         self.assertEqual(len(output), 64)
-        np.testing.assert_allclose(output[0], [0.001] * 7, atol=1e-7)
-        np.testing.assert_allclose(output[1], [0.001] * 7, atol=1e-7)
-        with self.assertRaises(ModelInferenceError):
-            model.predict(frame, [0.0] * 7, "wrong", image_history=[frame, frame],
-                          gripper_position_m=0.04)
+        np.testing.assert_allclose(output[0], [0.001] * 7 + [0.0], atol=1e-7)
+        np.testing.assert_allclose(output[1], [0.001] * 7 + [0.0], atol=1e-7)
+        model.begin_task("same-task")
+        model.begin_task("same-task")
+        self.assertEqual(fake.reset_count, 2)
+        self.assertEqual(fake.reset_seed, 8)
+        model.predict(frame, [0.0] * 7, fake.manifest["instruction"],
+                      image_history=[None, frame], gripper_position_m=0.04)
+        self.assertIsNone(fake.call[1])
+        with self.assertRaisesRegex(ModelInferenceError, "task_id"):
+            model.begin_task(None)
+        with self.assertRaisesRegex(ModelInferenceError, "expected 1280x720"):
+            model._prepare_frames({name: np.zeros((2, 3, 3), np.uint8) for name in frame})
+
+    def pickcube_server(self, **config_overrides):
+        """Inference server around a policy that draws z once per reset."""
+        class StylePolicy:
+            native_image_size = (384, 384)
+            manifest = {"instruction": config("model")["instruction"]}
+            seeds, histories, style_state, redraw = [], [], None, False
+
+            def reset(self, seed, **kwargs):
+                self.seeds.append(seed)
+                self.style_state = None
+
+            def predict(self, qpos, previous, current):
+                self.histories.append(previous)
+                if self.style_state is None or self.redraw:
+                    self.style_state = {"z": [float(len(self.histories))]}
+                return np.column_stack((np.tile(qpos[:7], (64, 1)), np.ones(64)))
+
+        policy = StylePolicy()
+        policy.seeds, policy.histories = [], []
+        with patch.object(PickCubeModel, "_load_policy", return_value=policy):
+            model = PickCubeModel({"source_path": "/unused", "checkpoint_path": "/unused",
+                                   "instruction": config("model")["instruction"],
+                                   **config_overrides})
+        server = HTTPServer(("127.0.0.1", 0), InferenceHandler)
+        server.model = model
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return policy, f"http://127.0.0.1:{server.server_port}"
+
+    def task_session(self, url, *, require_live=False, cameras=None):
+        robot_cfg = config("robot")
+        backend = RobotBackend("mock", robot_cfg)
+        self.addCleanup(backend.close)
+        http = build_opener(ProxyHandler({}))
+        return TaskSession(
+            cameras or Cameras(config("camera"), False), backend, config("model")["instruction"],
+            lambda obs: infer(http, url + "/infer", obs, 5.0),
+            camera_cfg=config("camera"), robot_cfg=robot_cfg, require_live=require_live)
+
+    def test_task_keeps_style_and_reports_missing_history_once(self):
+        policy, url = self.pickcube_server()
+        task = self.task_session(url)
+        first, second = task.predict(), task.predict()
+        self.assertEqual(policy.seeds, [0])
+        self.assertIsNone(policy.histories[0])
+        self.assertEqual(set(policy.histories[1]), {"external", "wrist", "external_top"})
+        self.assertEqual(task.style, [1.0])
+        self.assertNotEqual(first.request_id, second.request_id)
+        np.testing.assert_allclose(first.targets[-1][:7], first.observed_q)
+        self.task_session(url).predict()
+        self.assertEqual(policy.seeds, [0, 1])
+        # Another client took over the server, so this task would get a new z.
+        with self.assertRaisesRegex(ValueError, "style z"):
+            task.predict()
+        task = self.task_session(url)
+        task.predict()
+        policy.redraw = True
+        with self.assertRaisesRegex(RuntimeError, "style z"):
+            task.predict()
+
+    def test_status_reports_instruction_and_config_must_match(self):
+        _, url = self.pickcube_server()
+        with urlopen(url + "/status", timeout=2) as response:
+            self.assertEqual(json.loads(response.read())["instruction"],
+                             config("model")["instruction"])
+        with self.assertRaisesRegex(ModelConfigurationError, "instruction disagrees"):
+            self.pickcube_server(instruction="Hold position")
+
+    def test_training_view_crops_and_pads(self):
+        with patch.object(PickCubeModel, "_load_policy", return_value=type(
+                "Policy", (), {"native_image_size": (384, 384), "manifest": {"instruction": "x"}})()):
+            model = PickCubeModel({"source_path": "/unused", "checkpoint_path": "/unused"})
+        white = np.full((720, 1280, 3), 255, np.uint8)
+        front = np.zeros((720, 1280, 3), np.uint8)
+        front[:, 280:1000] = 255
+        outside_wrist = white.copy()
+        outside_wrist[:, 400:1264] = 0
+        views = model._prepare_frames({"front": front, "left": 255 - front, "wrist": white})
+        self.assertTrue((views["external"] == 255).all())
+        self.assertTrue((views["external_top"] == 0).all())
+        wrist = views["wrist"]
+        self.assertEqual(wrist.shape, (384, 384, 3))
+        self.assertTrue((wrist[:32] == 0).all() and (wrist[-32:] == 0).all())
+        self.assertTrue((wrist[32:-32] == 255).all())
+        views = model._prepare_frames({"front": front, "left": front, "wrist": outside_wrist})
+        self.assertTrue((views["wrist"] == 0).all())
+
+    def test_hardware_motion_requires_live_cameras(self):
+        _, url = self.pickcube_server()
+        with self.assertRaisesRegex(ValueError, "requires the live"):
+            self.task_session(url, require_live=True).predict()
+        camera_cfg = config("camera")
+        fresh = {name: {"serial_number": serial, "timestamp_ns": time.time_ns()}
+                 for name, serial in camera_cfg["serial_numbers"].items()}
+        require_live_cameras(fresh, camera_cfg, 0.5)
+        fresh["wrist"]["timestamp_ns"] -= 2 * 10**9
+        with self.assertRaisesRegex(ValueError, "wrist camera frame is stale"):
+            require_live_cameras(fresh, camera_cfg, 0.5)
+
+    def test_client_refuses_hardware_motion_without_cameras(self):
+        class HardwareRobot:
+            def __init__(self, *args):
+                pass
+
+            def status(self):
+                return {"mode": "hardware", "motion_enabled": True}
+
+        with patch("jetson.vla_client.RobotClient", HardwareRobot), \
+             patch("jetson.vla_client._inference_status", return_value=None), \
+             patch("sys.argv", ["vla_client", "--motion"]), \
+             patch("sys.stderr", io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit):
+                vla_client.main()
+        self.assertIn("requires --cameras", stderr.getvalue())
+
+    def test_capture_pair_checks_frame_spacing(self):
+        class FakeCameras:
+            def __init__(self, step_ns):
+                self.step_ns, self.count = step_ns, 0
+
+            def capture(self):
+                self.count += 1
+                self.last_capture_metadata = {"front": {"timestamp_ns": self.count * self.step_ns}}
+                return self.count
+
+        sleeps = []
+        good = capture_pair(FakeCameras(50_000_000), 0.05, 0.034, sleep=sleeps.append)
+        self.assertEqual(good[:2], (1, 2))
+        self.assertAlmostEqual(sleeps[0], 0.05, places=2)
+        with self.assertRaisesRegex(RuntimeError, "control interval"):
+            capture_pair(FakeCameras(0), 0.05, 0.034, sleep=sleeps.append)
+
+    def test_closed_loop_client_against_cpp_simulator(self):
+        """Whole client path; only the policy and the cameras are synthetic."""
+        executable = ROOT / "build" / "franka_controller"
+        self.assertTrue(executable.exists(), "build the C++ target before running tests")
+        robot_cfg = config("robot")
+        backend = RobotBackend("mock", robot_cfg, executable=executable, robot_ip="-")
+        robot_server = create_robot_server("127.0.0.1", 0, backend)
+        threading.Thread(target=robot_server.serve_forever, daemon=True).start()
+        self.addCleanup(backend.close)
+        self.addCleanup(robot_server.server_close)
+        self.addCleanup(robot_server.shutdown)
+
+        class ArmOnlyModel:
+            mode, horizon, action_step_s = "test", 64, 0.05
+            action_semantics = "joint_delta_rad"
+            requests = []
+
+            def predict(self, images, q, instruction, metadata, history, gripper):
+                self.requests.append((list(q), history[0] is None))
+                return [[0.00001] + [0.0] * 6 for _ in range(64)]
+
+        model = ArmOnlyModel()
+        inference_server = HTTPServer(("127.0.0.1", 0), InferenceHandler)
+        inference_server.model = model
+        threading.Thread(target=inference_server.serve_forever, daemon=True).start()
+        self.addCleanup(inference_server.server_close)
+        self.addCleanup(inference_server.shutdown)
+        network = {**config("network"), "port": inference_server.server_port,
+                   "robot_server_port": robot_server.server_port}
+        # A generous lead keeps the test independent of machine load.
+        settings = {"network": network,
+                    "robot": {**robot_cfg, "closed_loop_prefetch_steps": 20}}
+        with patch("jetson.vla_client.config", lambda name: settings.get(name) or config(name)), \
+             patch("sys.argv", ["vla_client", "--local", "--vla-chunk", "--closed-loop",
+                                "--steps", "3", "--execution-window-steps", "30"]):
+            vla_client.main()
+        status = backend.closed_loop_status()
+        self.assertEqual((status["state"], status["completed_windows"]), ("completed", 3))
+        self.assertEqual([missing for _, missing in model.requests], [True, False, False])
+        # Each request saw motion that had happened by then, not the initial or final pose.
+        positions = [q[0] for q, _ in model.requests]
+        self.assertEqual(positions[0], robot_cfg["initial_q"][0])
+        self.assertTrue(0 < positions[1] < 30e-5 - 1e-9)
+        self.assertTrue(positions[1] < positions[2] < 60e-5 - 1e-9)

@@ -3,7 +3,170 @@ import time
 import unittest
 
 from jetson.closed_loop import ClosedLoopPrefetch, WindowContinuity, ClosedLoopSequencer, WindowQueue
-from jetson.closed_loop import Window, ClosedLoopSimulatorRunner, HardwareClosedLoopRunner
+from jetson.closed_loop import (
+    HardwareClosedLoopRunner, Prediction, Window, targets_from_deltas, validate_reply,
+)
+
+
+class SimulatedRobot:
+    """Controller stand-in on a manual clock; inference advances the same clock."""
+
+    capacity = 2
+
+    def __init__(self, latencies, *, stalled_until=0.0, q_offset=0.0):
+        self.now = 0.0
+        self.latencies = iter(latencies)
+        self.stalled_until = stalled_until
+        self.q_offset = q_offset  # measured q minus commanded position
+        self.windows = []         # (id, steps, targets)
+        self.predictions = []
+        self.appended_at = []
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += max(seconds, 1e-3)
+
+    @property
+    def accepted_steps(self):
+        return sum(steps for _, steps, _ in self.windows)
+
+    @property
+    def executed_steps(self):
+        if not self.windows:
+            return 0.0
+        started = max(self.appended_at[0], self.stalled_until)
+        return min(max(0.0, (self.now - started) / 0.05), float(self.accepted_steps))
+
+    def status(self):
+        executed, end, done = self.executed_steps, 0, []
+        for window_id, steps, _ in self.windows:
+            end += steps
+            if executed >= end - 1e-9:
+                done.append(window_id)
+        state = "active" if len(done) < len(self.windows) else "completed"
+        return {"state": state, "depth": len(self.windows) - len(done),
+                "capacity": self.capacity, "accepted_windows": len(self.windows),
+                "accepted_steps": self.accepted_steps, "executed_steps": executed,
+                "remaining_s": (self.accepted_steps - executed) * 0.05,
+                "completed_window_ids": done}
+
+    def infer(self):
+        executed, accepted = self.executed_steps, self.accepted_steps
+        q = [self.q_offset + 0.001 * executed] * 7
+        # The policy commands a fixed ramp in time: step n ends at 0.001 * n.
+        targets = [[0.001 * (executed + index + 1)] * 7 for index in range(64)]
+        prediction = Prediction(
+            f"request-{len(self.predictions)}", targets, 0.05, q, self.now,
+            executed if self.windows else None, accepted if self.windows else None)
+        self.predictions.append(prediction)
+        self.now += next(self.latencies)
+        return prediction
+
+    def append(self, window, start):
+        if self.windows and self.status()["state"] != "active":
+            raise RuntimeError("closed")
+        targets = targets_from_deltas(start, window.actions)
+        self.windows.append((window.request_id, len(targets), targets))
+        self.appended_at.append(self.now)
+        return {"target_q": targets[-1]}
+
+    def runner(self, steps, windows, **options):
+        return HardwareClosedLoopRunner(
+            self.infer, self.append, self.status, steps, windows,
+            **{"interval_s": 0.05, "prefetch_steps": 5, "max_observation_age_s": 2.0,
+               "poll_interval_s": 0.005, "clock": self.clock, "sleep": self.sleep, **options})
+
+
+class ExecutionTimelineTest(unittest.TestCase):
+    def test_second_observation_waits_for_executed_progress(self):
+        robot = SimulatedRobot([0.1, 0.1, 0.1], stalled_until=3.0)
+        self.assertEqual(robot.runner(20, 3).run(), 3)
+        second = robot.predictions[1]
+        # Nothing moves before t=3 s; the trigger is 0.25 s before the queue ends.
+        self.assertGreaterEqual(second.observed_mono, 3.0 + 0.75 - 1e-6)
+        self.assertGreater(second.observed_q[0], 0.0)
+        self.assertEqual([window[0] for window in robot.windows],
+                         ["request-0", "request-1", "request-2"])
+
+    def test_targets_stay_absolute_when_tail_differs_from_measured_q(self):
+        robot = SimulatedRobot([0.1] * 3, q_offset=0.004)
+        robot.runner(20, 3).run()
+        step = 0
+        for _, _, targets in robot.windows:
+            for target in targets:
+                step += 1
+                # Within the rounding of one observation to a whole step.
+                self.assertAlmostEqual(target[0], 0.001 * step, delta=0.00051)
+
+    def test_full_horizon_window_drops_targets_already_elapsed(self):
+        robot = SimulatedRobot([0.1, 0.1])
+        robot.runner(64, 2).run()
+        self.assertEqual([steps for _, steps, _ in robot.windows], [64, 59])
+
+    def test_lead_follows_measured_latency(self):
+        robot = SimulatedRobot([0.6, 0.6])
+        robot.runner(20, 2).run()
+        self.assertLessEqual(robot.predictions[1].observed_mono, 0.6 + 1.0 - 0.6)
+
+    def test_slow_inference_is_refused_before_any_motion(self):
+        robot = SimulatedRobot([1.0])
+        with self.assertRaisesRegex(RuntimeError, "no motion was sent"):
+            robot.runner(20, 2).run()
+        self.assertEqual(robot.windows, [])
+
+    def test_late_result_is_not_appended(self):
+        robot = SimulatedRobot([0.1, 1.5])
+        with self.assertRaisesRegex(RuntimeError, "underflow"):
+            robot.runner(20, 2).run()
+        self.assertEqual(len(robot.windows), 1)
+
+    def test_expired_observation_is_not_executed(self):
+        robot = SimulatedRobot([2.5])
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            robot.runner(20, 1).run()
+        self.assertEqual(robot.windows, [])
+
+    def test_full_queue_blocks_new_requests(self):
+        robot = SimulatedRobot([0.1, 0.1])
+        robot.capacity = 1
+        with self.assertRaisesRegex(RuntimeError, "underflow"):
+            robot.runner(20, 2).run()
+        self.assertEqual((len(robot.predictions), len(robot.windows)), (1, 1))
+
+    def test_missing_execution_receipt_is_an_error(self):
+        robot = SimulatedRobot([0.1])
+        runner = robot.runner(20, 1)
+        status = robot.status
+        runner.status_window = lambda: {**status(), "completed_window_ids": []}
+        with self.assertRaisesRegex(RuntimeError, "did not execute every"):
+            runner.run()
+
+
+class ReplyValidationTest(unittest.TestCase):
+    CONTEXT = {"request_id": "r", "task_id": "t", "interval_s": 0.05}
+
+    @staticmethod
+    def reply(**changes):
+        return {
+            "id": "r", "task_id": "t", "type": "joint_delta_rad",
+            "action_semantics": "joint_delta_rad", "units": "rad",
+            "joint_order": [f"J{index}" for index in range(1, 8)],
+            "horizon": 2, "action_interval_s": 0.05, "actions": [[0.0] * 7] * 2, **changes}
+
+    def test_accepts_matching_reply(self):
+        self.assertEqual(len(validate_reply(self.reply(), **self.CONTEXT)), 2)
+
+    def test_rejects_every_contract_violation(self):
+        for changes in (
+            {"id": "old"}, {"task_id": "old"}, {"units": "deg"}, {"type": "absolute"},
+            {"action_semantics": "joint_absolute_rad"}, {"joint_order": ["J1"]},
+            {"horizon": 64}, {"action_interval_s": 0.1}, {"action_interval_s": None},
+            {"actions": [[0.0] * 8] * 2}, {"actions": [[float("nan")] * 7] * 2}, {"actions": []},
+        ):
+            with self.subTest(changes), self.assertRaises(ValueError):
+                validate_reply(self.reply(**changes), **self.CONTEXT)
 
 
 class ClosedLoopPrefetchTest(unittest.TestCase):
@@ -106,87 +269,6 @@ class ClosedLoopPrefetchTest(unittest.TestCase):
         queue.append(Window("a", [[0.001] * 7], 0.05, 64))
         with self.assertRaises(RuntimeError):
             queue.append(Window("b", [[0.001] * 7], 0.05, 64))
-
-    def test_simulator_runner_prefetches_during_consumption(self):
-        inferred = 0
-        consuming = threading.Event()
-        prefetched_while_consuming = threading.Event()
-        appended = []
-
-        def infer():
-            nonlocal inferred
-            inferred += 1
-            if inferred > 1 and consuming.wait(1.0):
-                prefetched_while_consuming.set()
-            return self.reply(inferred)
-
-        def consume(window):
-            consuming.set()
-            time.sleep(0.02)
-            consuming.clear()
-
-        with ClosedLoopSimulatorRunner(
-            infer, appended.append, consume, [0.0] * 7, 20, 3
-        ) as runner:
-            self.assertEqual(runner.run(), 3)
-        self.assertTrue(prefetched_while_consuming.is_set())
-        self.assertEqual([window.request_id for window in appended],
-                         ["request-1", "request-2", "request-3"])
-
-    def test_simulator_runner_does_not_append_failed_prefetch(self):
-        replies = iter([self.reply(1), {"id": "bad", "actions": []}])
-        appended = []
-        with ClosedLoopSimulatorRunner(
-            lambda: next(replies), appended.append, lambda window: None,
-            [0.0] * 7, 20, 2,
-        ) as runner:
-            with self.assertRaises(ValueError):
-                runner.run()
-        self.assertEqual([window.request_id for window in appended], ["request-1"])
-
-    def test_simulator_runner_rejects_prefetch_underflow(self):
-        calls = 0
-        appended = []
-
-        def infer():
-            nonlocal calls
-            calls += 1
-            if calls > 1:
-                time.sleep(0.05)
-            return self.reply(calls)
-
-        with ClosedLoopSimulatorRunner(
-            infer, appended.append, lambda window: None,
-            [0.0] * 7, 20, 2,
-        ) as runner:
-            with self.assertRaisesRegex(RuntimeError, "underflow"):
-                runner.run()
-        self.assertEqual([window.request_id for window in appended], ["request-1"])
-
-    def test_hardware_runner_completes_all_windows(self):
-        replies = iter(self.reply(index) for index in range(3))
-        appended = []
-        statuses = iter([
-            {"state": "active"}, {"state": "active"},
-            {"state": "active"}, {"state": "completed"},
-        ])
-        with HardwareClosedLoopRunner(
-            lambda: next(replies), appended.append, lambda: next(statuses),
-            [0.0] * 7, 20, 3, poll_interval_s=0.0,
-        ) as runner:
-            self.assertEqual(runner.run(), 3)
-        self.assertEqual(len(appended), 3)
-
-    def test_hardware_runner_rejects_early_controller_stop(self):
-        replies = iter([self.reply(1), self.reply(2)])
-        appended = []
-        with HardwareClosedLoopRunner(
-            lambda: next(replies), appended.append,
-            lambda: {"state": "completed"}, [0.0] * 7, 20, 2,
-        ) as runner:
-            with self.assertRaisesRegex(RuntimeError, "underflow"):
-                runner.run()
-        self.assertEqual(len(appended), 1)
 
 
 if __name__ == "__main__":
