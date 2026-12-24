@@ -7,7 +7,7 @@ import uuid
 
 from dataclasses import dataclass, replace
 import numpy as np
-from realtime import CAMERAS, Mapping, Stamp, vector, integer
+from realtime import CAMERAS, Mapping, Stamp, STEP, vector, integer
 from common import VIEWS, joints
 from .observation_manager import require_live_cameras
 
@@ -319,6 +319,13 @@ class Feedback:
                    "collision" if state["collision"] else "stopped" if state["stop_requested"] else "", unpack(state.get("snapshot")), unpack(state.get("receipts", [])))
 
 
+STARTUP_GRIP_WAIT_NS = 10_000_000
+
+
+class IdleGripStale(TimeoutError):
+    """Only an empty, idle controller before the first run may wait for a new sample."""
+
+
 class StateBuffer:
     def __init__(self, capacity=128, max_age_ns=100_000_000):
         self.lock = threading.Lock()
@@ -355,8 +362,23 @@ class StateBuffer:
         if item is None:
             raise LookupError("no causal feedback")
         if issues:
+            s = item.snapshot
+            if (issues == ("grip_stale",) and not item.fault and not item.is_grasped
+                    and not item.receipts and not item.run_id and not item.accepted_steps
+                    and not item.executed_ns and s and s.state == "idle" and not s.run_id
+                    and not s.events and not s.accepted_steps and not s.executed_ns):
+                raise IdleGripStale("stale or uncertain feedback grip_stale")
             raise TimeoutError("stale or uncertain feedback " + ", ".join(issues))
         return item
+
+
+def progress_poll_ns(executed_ns):
+    """Aim the next read at a knot. Never round the reported progress."""
+    remaining = STEP - executed_ns % STEP
+    # Leave room for another read if the usual period would land just short.
+    if 20_000_000 < remaining < 25_000_000:
+        return remaining - 5_000_000
+    return min(20_000_000, max(5_000_000, remaining))
 
 
 class Streams:
@@ -404,9 +426,13 @@ class Streams:
 
     def push_feedback(self, state, received):
         state.update(clock_error_ns=self.mapping.error_ns, mapping_version=self.mapping.version)
-        self.states.push(Feedback.from_state(state, received))
-        if self.low_latency and received-state["grip_ns"] >= 75_000_000:
-            return .005
+        feedback = Feedback.from_state(state, received)
+        self.states.push(feedback)
+        if self.low_latency:
+            if received-state["grip_ns"] >= 75_000_000:
+                return .005
+            if feedback.snapshot and feedback.snapshot.state == "active":
+                return progress_poll_ns(feedback.executed_ns)/1e9
 
     def _run(self, read, period):
         try:

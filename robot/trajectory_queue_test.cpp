@@ -72,6 +72,45 @@ int main() {
     try { barrier.append({segment}, start, 1e-9, 1); assert(false); } catch (const std::runtime_error&) {}
     assert(!barrier.has_tail());
 
+    // A replacement may win only before the prevalidated fallback is selected.
+    auto moving = segment;
+    moving.end_velocity[0] = 0.001;
+    moving.end_acceleration[0] = 0.002;
+    auto brake = segment;
+    brake.start_velocity = moving.end_velocity;
+    brake.start_acceleration = moving.end_acceleration;
+    brake.target[0] = 0.0011;
+    auto continuation = brake;
+    continuation.target[0] = 0.0012;
+    TrajectoryQueue armed;
+    armed.append({moving},start,0,0,{brake});
+    assert(armed.advance_or_close());
+    try { armed.append({continuation},moving.target,0,1); assert(false); }
+    catch (const std::runtime_error&) {}
+    assert(armed.advance_or_close()->target == brake.target);
+    assert(armed.progress().braking && armed.progress().stop_steps == 1);
+    try { armed.append({continuation},moving.target); assert(false); }
+    catch (const std::runtime_error&) {}
+    assert(!armed.advance_or_close());
+    armed.clear(true);
+    try { armed.append({moving},start,0,0,{segment}); assert(false); }
+    catch (const std::runtime_error&) {}
+    assert(!armed.has_tail());
+    for (int i=0; i<500; ++i) {
+        TrajectoryQueue race;
+        race.append({moving},start,0,0,{brake});
+        assert(race.advance_or_close());
+        std::optional<TrajectorySegment> next;
+        std::thread consume([&] { next = race.advance_or_close(); });
+        bool won = false;
+        try { race.append({continuation}, moving.target); won = true; }
+        catch (const std::runtime_error&) {}
+        consume.join();
+        assert(next && next->target == (won ? continuation.target : brake.target));
+        assert(!race.advance_or_close());
+        assert(race.progress().braking != won);
+    }
+
     TrajectoryQueue halted;
     halted.append({segment, segment, segment}, start);
     assert(halted.advance_or_close());

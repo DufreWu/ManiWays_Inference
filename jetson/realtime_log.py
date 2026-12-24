@@ -26,8 +26,17 @@ class Journal:
 
 def metrics(rows):
     groups, windows, timeouts = {},{},0
+    fallback = None
+    counts = dict(accepted=0, fallback=0, fallback_complete=0, stop_unconfirmed=0)
     for row in rows:
         stage = row["stage"]
+        if stage in counts:
+            counts[stage] += 1
+        if stage == "fallback":
+            fallback = row["t_ns"]
+        if stage == "fallback_complete" and fallback is not None:
+            groups.setdefault("fallback_wait",[]).append(row["t_ns"]-fallback)
+            fallback = None
         if stage == "accepted":
             groups.setdefault("accept",[]).append(row["latency_ns"])
             e = row["receipt"]
@@ -43,7 +52,7 @@ def metrics(rows):
         if stage=="commit_uncertain" or (stage=="stop_requested" and any(
                 word in row["reason"].lower() for word in ("timeout","deadline","expired"))):
             timeouts += 1
-    return dict(timeouts=timeouts,ms={k:dict(n=len(v),**dict(zip(("p50","p95","p99"),
+    return dict(counts=counts,timeouts=timeouts,ms={k:dict(n=len(v),**dict(zip(("p50","p95","p99"),
                     (np.percentile(v,[50,95,99])/1e6).tolist()))) for k,v in groups.items()})
 
 

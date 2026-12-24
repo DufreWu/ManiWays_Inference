@@ -1,4 +1,5 @@
 """Read-only timing fixture. No guard, submission, motion or goal rendering."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from urllib.request import build_opener, ProxyHandler
@@ -8,6 +9,7 @@ import numpy as np
 from common import config
 from realtime import CAMERAS, Context, STEP, uid
 from .closed_loop import GripperRangeError
+from .grip_diagnostics import grip_labels, grip_summary
 from .rdt_async import AsyncRDT
 from .realtime_log import Journal
 from .vla_client import _inference_status, _inference_timeout, infer, standard_actions
@@ -66,9 +68,9 @@ def sample(stream, first, last_frame):
     raise RuntimeError(f"capture stopped: {stream.failure}")
 
 
-def benchmark(stream, model, instruction, count, record=None, *, frozen=None):
+def benchmark(stream, model, instruction, count, record=None, *, frozen=None, shadow=False):
     with ThreadPoolExecutor(3, thread_name_prefix="png") as pool:
-        return _benchmark(stream, model, instruction, count, record, frozen, pool)
+        return _benchmark(stream, model, instruction, count, record, frozen, pool, shadow)
 
 
 def encode_history(pool, cameras, groups):
@@ -78,11 +80,15 @@ def encode_history(pool, cameras, groups):
     return [{k: job.result()[k] for k, job in group.items()} for group in jobs]
 
 
-def _benchmark(stream, model, instruction, count, record, frozen, pool):
+def _benchmark(stream, model, instruction, count, record, frozen, pool, shadow):
     task, run = uid(), uid()
     last_frame = 0
     totals = []
+    shadow_totals = []
     rejected = 0
+    out_of_range = 0
+    labels = Counter()
+    cfg = config("robot")
     for i in range(count):
         if frozen is None:
             t, f, groups, wait = sample(stream, i == 0, last_frame)
@@ -106,16 +112,33 @@ def _benchmark(stream, model, instruction, count, record, frozen, pool):
         try:
             block = pending.result()
         except GripperRangeError as exc:
-            # Only this read-only benchmark continues. No clipping or substitute block.
+            if not isinstance(model, StandardProbe):
+                raise
             rejected += 1
             failure = str(exc)
-            tag = "" if isinstance(model, StandardProbe) else f"z_id={model.z_id} "
-            result = f"{tag}REJECTED {exc}"
+            result = f"REJECTED {exc}"
         else:
             result = block if isinstance(model, StandardProbe) else (
                 f"z_id={block.z_id} grip_range=[{min(block.grip_intent)}, {max(block.grip_intent)}]")
+            if not isinstance(model, StandardProbe):
+                raw_grip = block.grip_intent
         end = stream.now()
+        if not isinstance(model, StandardProbe):
+            classes = grip_labels(raw_grip, cfg)
+            labels.update(classes)
+            invalid = classes.count("above")+classes.count("below")
+            if invalid:
+                out_of_range += 1
+                result += f" outside_label_range={invalid}/64"
         totals.append((end-started)/1e6)
+        extra = {}
+        if shadow:
+            from .shadow import preview
+            check = preview(block,dict(q=f.q,q_d=f.q_d,dq=f.dq),cfg)
+            check["total_ns"] = stream.now()-started
+            shadow_totals.append(check["total_ns"]/1e6)
+            result += f" shadow={check['curve_check']} stationary={check['stationary']}"
+            extra["shadow"] = check
         if record:
             record(dict(id=ctx.request_id, task_id=task, context=ctx, observed_q=f.q,
                         state=dict(q=f.q, q_d=f.q_d, dq=f.dq, q_command=f.q_command,
@@ -123,11 +146,18 @@ def _benchmark(stream, model, instruction, count, record, frozen, pool):
                                    gripper_is_grasped=f.is_grasped),
                         frames=[{k:(v.frame_id,v.stamp) for k,v in g.items()} for g in groups],
                         has_history=i>0, replay=frozen is not None, wait_ns=wait, encode_ns=sent-started, roundtrip_ns=end-sent,
-                        total_ns=end-started, rejection=failure))
+                        total_ns=end-started, rejection=failure, **extra))
         print(f"request={i+1} frame={last_frame} wait_ms={wait/1e6:.1f} "
               f"encode_ms={(sent-started)/1e6:.1f} rtx_roundtrip_ms={(end-sent)/1e6:.1f} "
               f"total_ms={totals[-1]:.1f} H64x8 {result}", flush=True)
-    print(f"timed={count} gripper_rejected={rejected} valid_predictions={count-rejected}")
+    if isinstance(model, StandardProbe):
+        print(f"timed={count} gripper_rejected={rejected} valid_predictions={count-rejected}")
+    else:
+        print(f"timed={count} raw_h64={count} grip_out_of_range_blocks={out_of_range} execution=disabled")
+        print(grip_summary(labels))
+    if shadow_totals:
+        p = np.percentile(shadow_totals,[50,95,99])
+        print(f"shadow_ms n={count} p50={p[0]:.1f} p95={p[1]:.1f} p99={p[2]:.1f}")
     if len(totals)>1:
         p = np.percentile(totals[1:], [50,95,99])
         print(f"warm_total_ms n={count-1} p50={p[0]:.1f} p95={p[1]:.1f} p99={p[2]:.1f}")
@@ -143,7 +173,7 @@ def check_draw(reply, pair, index, inputs, noises):
             or draw["completed"] is not True or draw["draw_index"] != index
             or not digest or not noise):
         raise ValueError("seed probe provenance mismatch")
-    if inputs.setdefault(index > 0, digest) != digest:
+    if inputs is not None and inputs.setdefault(index > 0, digest) != digest:
         raise ValueError("frozen policy input changed")
     if noises.setdefault((pair[0], index), noise) != noise:
         raise ValueError("action noise changed at fixed seed and draw")
@@ -178,8 +208,10 @@ def check_service(net, *, standard=False, seed_probe=False):
 
 
 def run(stream, net, count, *, standard=False, trace=None, replay_tasks=None, seed_probe=False,
-        service=None):
-    if seed_probe and (standard or replay_tasks != 4 or count < 2):
+        service=None, audit_dir=None, shadow=False):
+    if shadow and (standard or not trace or replay_tasks):
+        raise ValueError("shadow requires fresh A033 trace")
+    if seed_probe and (standard or (replay_tasks is not None and (replay_tasks != 4 or count < 2))):
         raise ValueError("expected four frozen A033 tasks with history")
     http, url, instruction, timeout = service or check_service(net, standard=standard, seed_probe=seed_probe)
     mode = "standard-rdt-1b" if standard else "pickcube"
@@ -189,7 +221,7 @@ def run(stream, net, count, *, standard=False, trace=None, replay_tasks=None, se
     # finite gripper overshoot, and write after timing, outside the worker.
     replies = {}
 
-    inputs, noises = {}, {}
+    inputs, noises = ({} if replay_tasks else None), {}
 
     def request(obs):
         nonlocal draw_index
@@ -198,6 +230,9 @@ def run(stream, net, count, *, standard=False, trace=None, replay_tasks=None, se
         reply = infer(http, url, obs, timeout)
         if seed_probe:
             check_draw(reply, pair, draw_index, inputs, noises)
+            if audit_dir and pair == [0, 0] and draw_index == 1:
+                from .a033_audit import export
+                export(audit_dir, obs, reply)
             draw_index += 1
         if trace:
             replies[obs["id"]] = reply
@@ -216,6 +251,6 @@ def run(stream, net, count, *, standard=False, trace=None, replay_tasks=None, se
             if frozen:
                 print(f"fixed_input_replay task={index+1}/{replay_tasks}", flush=True)
             with closing(factory(request)) as model:
-                benchmark(stream, model, instruction, count, record if trace else None, frozen=frozen)
+                benchmark(stream, model, instruction, count, record if trace else None, frozen=frozen, shadow=shadow)
                 if seed_probe and styles.setdefault(pair[1], model.style[0]) != model.style[0]:
                     raise ValueError("style changed with action seed at fixed prior")

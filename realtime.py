@@ -10,6 +10,7 @@ STEP = 50_000_000
 CAMERAS = ("front", "wrist", "left")
 ZERO = (0.,) * 7
 VERSION = 1
+ABSOLUTE_H64 = "joint_position_rad_plus_gripper_intent"
 
 
 def uid():
@@ -153,6 +154,9 @@ class Snapshot:
     events: tuple
     state: str
     state_id: str
+    stop_reserve_ns: int = 0
+    stop_steps: int = 0
+    stop_executed_ns: int = 0
 
     @property
     def remaining_ns(self):
@@ -171,6 +175,12 @@ class Block:
     reference_id: str | None = None
     step_ns: int = STEP
 
+    def __post_init__(self):
+        if len(self.q_abs) != 64 or self.step_ns != STEP:
+            raise ValueError("expected native H64 at 20 Hz")
+        object.__setattr__(self, "q_abs", tuple(vector(q) for q in self.q_abs))
+        object.__setattr__(self, "grip_intent", vector(self.grip_intent, 64))
+
 
 @dataclass(frozen=True)
 class HandoffPlan:
@@ -183,8 +193,10 @@ class HandoffPlan:
     first_row: int
     targets: tuple
     events: tuple
+    stop_reserve_ns: int = 0
 
     def __post_init__(self):
+        integer(self.stop_reserve_ns, "stop reserve")
         integer(self.handoff_ns, "handoff")
         integer(self.deadline_ns, "deadline")
         if not self.window_id or not 1 <= integer(self.first_row, "first row") <= 64:

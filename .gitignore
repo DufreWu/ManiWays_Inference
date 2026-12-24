@@ -7,3 +7,4 @@ config/deployment.json
 
 /build/
 /dashboard/logs/
+/style_ref/

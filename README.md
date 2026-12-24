@@ -18,13 +18,27 @@ python3 -m unittest discover -s tests -p test_realtime.py -v
 
 两次运行分别生成独立的 `build/<id>.jsonl`。以 `task_id → run_id → request_id → window_id → event_id` 关联记录。第 26 步冻结进度，第 30 步收到预测。普通路径保留已承诺的六步，再提交 N7–N38。闭爪路径在第 32 步边界只执行一次闭爪，收到匹配结果和新阶段许可后创建新 run，使用两组三路图和原 z。模拟在停止确认后返回 `UNVERIFIED`。分位数来自可控时间轴，不能用于配置真机。
 
+### 连续交接与只读回放
+
+以下三条命令依次运行本地长链模拟、连接现场相机及只读服务采样、离线复核采样文件。第二条需要已运行的 A033 probe 和 Panda 状态服务，输出文件须使用新路径。已有日志时可单独运行第三条。
+
+```bash
+python3 -m jetson.mock_realtime --windows 40
+python3 -m jetson.check_sync --realtime --low-latency --live-probe --shadow --rtx 40 --trace-jsonl build/shadow-new.jsonl
+python3 -m jetson.shadow build/shadow-new.jsonl
+```
+
+长链模拟的最后一次续接主动拒绝，预期记录一次 fallback 和 fallback_complete。回执将 executed_ns 与 stop_executed_ns 分开。仅在有效许可和已提交停止段等条件满足时，调度器可在续接超时或被拒后监测备用段完成。反馈异常、许可失效或故障仍走独立停止。
+
+Shadow 对每次观测独立模拟首窗，记录静止条件和未经 QP 拟合的 Mock 曲线检查结果，始终禁止执行。shadow_ms 从选定观测起计至本地检查结束，不包括等待观测。此测试不能验证真实交接、碰撞或制动。
+
 ### 与 A 对接
 
 - 公共协议见 `realtime.py`。相机顺序为 front、wrist、left。时间统一为 Panda 单调时钟整数纳秒。策略 50 ms，关节位置单位 rad，夹爪总宽和单指位置单位 m。用 `state_id` 核对同一快照，状态时间与可用时间分别记录。
 - Panda 由本地装配代码在 `create_server` 之前调用 `robot.action_buffer.ActionBuffer(backend, guard, task_id, log)`。每个实例绑定一次任务，HTTP 无法创建 guard 或解除停止锁定。未装配时 `/realtime/*` 默认关闭。装配后旧运动入口不能向同一队列追加。现有同步对照和旧客户端仍独立保留。
 - Jetson 调用 `jetson.vla_client.run_realtime(robot, cameras, task, observation, manager, url, log)`。robot 为 RobotClient，url 为 RTX 的完整 /infer 地址。task 包含与 Panda 一致的新 task_id、goal_xyz_m、calib_id 和训练指令。两端 log 分别使用 `with Journal(path) as log`，来自 `jetson.realtime_log`，使用不同的新文件。真实部署还需 A 的三个模块显式声明 hardware_ready、现场配置与人工确认。联调入口不会自动启动真机。
 - A 的 build 返回实测 q、gripper_position_m、state_id、frame_ids、instruction、camera_order、images、image_history、camera_metadata 和 diagnostics。图像使用三路 384×384 RGB 的无损 PNG Base64。diagnostics 记录选帧时间与 age_ns。首帧由 task["first"] 标识。旧模型兼容路径独立。指定参考风格时由上游提供已编码的 style_z、reference_id、style_source（reference 或 reuse）。
-- update 返回 TaskDecision，阶段或许可改变必须增大 phase_version。plan_grip 返回 GripPlan，last_row 表示最后允许的手臂行，事件行号从 1 开始。每次只承诺至首个夹爪屏障。guard.prepare 返回 GuardResult，曲线从 plan.boundary 开始，每段 Segment.end 包含 q、dq 和 ddq。现有安全门只接受首尾静止、无需另附制动段的原生周期曲线。过期、错版、未对齐、夹爪越界和未通过检查的结果均不会用于下一次提交。
+- update 返回 TaskDecision，阶段或许可改变必须增大 phase_version。plan_grip 返回 GripPlan，last_row 表示最后允许的手臂行，事件行号从 1 开始。每次只承诺至首个夹爪屏障。guard.prepare 返回 GuardResult，曲线从 plan.boundary 开始，每段 Segment.end 包含 q、dq 和 ddq。首次起步须静止，续接须继承已承诺末端的 q、dq、ddq。运动尾端必须附带已检查且最终静止的 stop_curve。过期、错版、未对齐、夹爪越界和未通过检查的结果均不会用于下一次提交。
 - 模拟配置为 32 步窗口、6 步预取。实际窗口、提前量和超时从 config/robot.yaml 读取。现场需先验证时钟、反馈频率、连续段对齐、全链路耗时、制动与失联保护。真机开关默认关闭。
 
 ## 标准 RDT-1B 只读对照
@@ -325,7 +339,7 @@ A028-K4 的语言、视觉、归一化和检查点约束仍由 `server/vla_model
 - 人工确认后会开始新任务，重新取观测并重新推理；确认前的预测只作预览。
 - 轨迹从 `q_d` 起算并检查整条插值曲线。`q_d` 在校验后变化超过 1e-5 rad 时必须重新校验。
 - 夹爪第八维的开合变化在对应段结束时触发。相同目标去重，重叠指令、抓取失败或抓取丢失会中断执行。夹爪小幅越界截断仅限旧 dry-run 预览，闭环仍严格拒绝越界。
-- 每个窗口的端点速度和加速度为零。窗口之间可连续交接，不保证以非零速度穿越边界。队列按任务隔离，每个服务实例只运行一个闭环任务，完成或停止后重启服务再进行下一次任务。
+- 旧同步窗口的端点速度和加速度为零。窗口之间可连续交接，不保证以非零速度穿越边界。队列按任务隔离，每个服务实例只运行一个闭环任务，完成或停止后重启服务再进行下一次任务。
 
 `robot/` 的控制器协议已变化，更新后必须在 Panda2018 重新编译 `franka_controller`。
 
@@ -477,3 +491,17 @@ python3 -m jetson.action_test \
 ```
 
 脚本在操作员确认后重新读取状态、模式和运动权限，再使用新状态的 `state_id` 执行验证。`/action` 提交包含 `expected_q`、`state_id` 和一次性 `command_id`。服务端拒绝过期快照、状态漂移超过安全容差、动作篡改及重复命令。成功后程序读取实际七关节位置并报告每轴实际位移；只执行收到的一个动作。
+
+### A033 实时 H64 联调接口
+
+以 `realtime.py` 中的类型为准。RTX、Jetson 和 Panda 控制服务应同步更新，尤其要保证交接结构包含同一版停止余量字段。
+
+| 边界 | 数据约定 |
+|---|---|
+| RTX → Jetson | 实时请求指定 `requested_action_semantics=joint_position_rad_plus_gripper_intent`。响应的 `type` 与 `action_semantics` 必须一致。兼容老服务显式标注的 `joint_delta_rad_plus_gripper`，仅该格式从观测实测 q 逐行累加。 |
+| B → A Task Manager | `plan_grip(block, decision, committed_events) → GripPlan`。完整 `block.q_abs` 为 64×7，单位 rad。`block.grip_intent` 为 64 个原始有限浮点数。−1、0、+1 是闭合、保持、张开的训练标签。超出标签范围的值保留并单独统计。原始值不能直接驱动夹爪。 |
+| A → B Scheduler | 返回 `last_row` 和按行排序的 `Grip(event_id, row, kind)`。行号从 1 开始。第 i 行手臂目标在 i×50 ms 到期，夹爪在 (i−1)×50 ms 生效。B 核对阶段许可、去重并在事件处截断。 |
+| B → A TrajectoryGuard | `prepare(plan, boundary, feedback, scene, decision) → GuardResult`。plan.targets 是选中窗口的绝对目标，prefix 是尚未执行的批准曲线，boundary 提供交接 q/dq/ddq。feedback 为控制端最新实测快照。handoff_ns、deadline_ns 为 Panda 单调时钟纳秒，首段 handoff_ns 为 0。stop_reserve_ns 是控制端预留时间，已计入续接截止时刻。 |
+| A → B Action Buffer | `ACCEPT` 时交付相同数量的 50 ms Segment 和一致的事件，B 校验后原样提交，不重拟合、不改时长。`REJECT`、`BRAKE`、`FAULT` 均不得提交。运动窗口与备用停止段原子提交。及时续接只替换未启动的备用段，制动开始后拒绝续接。 |
+
+`python3 -m unittest discover -s tests -p test_realtime.py` 可在已构建 C++ 模拟器的环境中联调。离线诊断使用 `python3 -m jetson.analyze_a033 build/test-02.jsonl`。统计中的 `above_legacy_delta` 是历史阈值对照。现有真机保护和现场验证要求仍然生效。

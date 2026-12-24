@@ -429,7 +429,10 @@ int main(int argc, char** argv) try {
                       << progress.capacity << ' ' << progress.accepted_windows << ' '
                       << progress.completed_windows << ' ' << progress.accepted_segments << ' '
                       << progress.completed_segments + fraction << ' '
-                      << progress.remaining_s - elapsed << std::endl;
+                      << progress.remaining_s - elapsed;
+            if (progress.stop_steps)
+                std::cout << ' ' << progress.stop_steps << ' ' << progress.braking;
+            std::cout << std::endl;
             continue;
         }
         if (line == "gripper-feedback") {
@@ -608,12 +611,12 @@ int main(int argc, char** argv) try {
             } catch (const std::exception& e) { std::cout << "error " << e.what() << std::endl; }
             continue;
         }
-        if (op == "queue" || op == "commit") {
+        if (op == "queue" || op == "commit" || op == "commit-stop") {
             // Reject bad windows without leaving the process: earlier windows may
             // still be executing.
             try {
                 long long deadline = 0;
-                if (op == "commit" && (!(input >> deadline) || deadline <= 0))
+                if (op != "queue" && (!(input >> deadline) || deadline <= 0))
                     throw std::runtime_error("missing deadline");
                 Q expected_start{};
                 for (auto& value : expected_start)
@@ -622,7 +625,10 @@ int main(int argc, char** argv) try {
                 std::size_t count = 0;
                 if (!(input >> count) || count == 0 || count > 64)
                     throw std::runtime_error("malformed queued trajectory length");
-                std::vector<TrajectorySegment> segments(count);
+                std::size_t backup = 0;
+                if (op == "commit-stop" && (!(input >> backup) || !backup || backup > 64))
+                    throw std::runtime_error("invalid stop length");
+                std::vector<TrajectorySegment> segments(count + backup);
                 for (auto& segment : segments) {
                     if (!(input >> segment.duration) || !std::isfinite(segment.duration)
                         || segment.duration <= 0)
@@ -652,7 +658,9 @@ int main(int argc, char** argv) try {
                                 "queued trajectory start differs from controller state");
                 if (emergency || closed_loop_state.stop_requested)
                     throw std::runtime_error("stop latched");
-                trajectory_queue.append(segments, expected_start, 1e-9, deadline);
+                std::vector<TrajectorySegment> stop(segments.begin()+count, segments.end());
+                segments.resize(count);
+                trajectory_queue.append(segments, expected_start, 1e-9, deadline, std::move(stop));
 #ifdef WITH_FRANKA
                 if (robot && !closed_loop_thread.joinable()) {
                     {

@@ -5,9 +5,23 @@ from hashlib import sha256
 from threading import Lock
 import json
 
-from realtime import Block, CAMERAS, VERSION, vector, wire
-from .closed_loop import GripperRangeError, targets_from_deltas, validate_reply
-from .maniways_h64_adapter import native_h64_actions
+from realtime import ABSOLUTE_H64, Block, CAMERAS, VERSION, vector, wire
+from .maniways_h64_adapter import absolute_h64
+
+
+def style_identity(reply):
+    z = vector(reply["style_z"], 16)
+    style = reply["style"]
+    identity = (z, style["source"], style.get("seed"), style.get("reference_id"))
+    if (identity[1] not in ("prior","fixed","reference","reuse")
+            or identity[1] == "prior" and type(identity[2]) is not int
+            or identity[1] in ("reference","reuse") and not identity[3]):
+        raise ValueError("incomplete style provenance")
+    return identity
+
+
+def style_id(z):
+    return sha256(json.dumps(z).encode()).hexdigest()[:16]
 
 
 class AsyncRDT:
@@ -43,36 +57,24 @@ class AsyncRDT:
             raise ValueError("missing history allowed only on first task frame")
         q = vector(obs["q"])
         obs.update(id=ctx.request_id, task_id=ctx.task_id, robot_state_id=ctx.state_id,
-                   protocol=VERSION, context=wire(ctx))
+                   protocol=VERSION, context=wire(ctx), requested_action_semantics=ABSOLUTE_H64)
         reply = self.infer(obs)
         if (reply.get("protocol") != VERSION or reply.get("context") != wire(ctx)
                 or tuple(reply.get("camera_order", ())) != CAMERAS or reply.get("model_mode") != "pickcube"):
             raise ValueError("wrong inference context, camera order or policy")
-        native_h64_actions(reply)
-        try:
-            actions = validate_reply(reply, request_id=ctx.request_id, task_id=ctx.task_id, interval_s=.05)
-        except GripperRangeError:
-            # RTX already consumed this observation. Preserve history and verify
-            # style even if the first prediction cannot produce a motion block.
-            self._check_style(reply)
-            raise
+        if reply.get("id") != ctx.request_id or reply.get("task_id") != ctx.task_id:
+            raise ValueError("foreign prediction request or task")
+        targets = absolute_h64(reply, q)
         self._check_style(reply)
-        targets = targets_from_deltas(q, actions)
-        return Block(ctx, tuple(vector(t[:7]) for t in targets), tuple(t[7] for t in targets),
+        return Block(ctx, tuple(t[:7] for t in targets), tuple(t[7] for t in targets),
                      self.z_id, *self.style)
 
     def _check_style(self, reply):
-        z = vector(reply["style_z"], 16)
-        style = reply["style"]
-        identity = (z, style["source"], style.get("seed"), style.get("reference_id"))
-        if (identity[1] not in ("prior","fixed","reference","reuse")
-                or identity[1] == "prior" and type(identity[2]) is not int
-                or identity[1] in ("reference","reuse") and not identity[3]):
-            raise ValueError("incomplete style provenance")
+        identity = style_identity(reply)
         if self.style is not None and identity != self.style:
             raise ValueError("style z changed within task")
         self.style = identity
-        self.z_id = sha256(json.dumps(z).encode()).hexdigest()[:16]
+        self.z_id = style_id(identity[0])
 
     def close(self):
         self.worker.shutdown(wait=False)

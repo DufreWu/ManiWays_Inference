@@ -303,13 +303,19 @@ def absolute_targets(start: Iterable[float], deltas: Iterable[Iterable[float]]) 
     return np.asarray(values, dtype=np.float64)
 
 
-def check_stop_and_jerk(plan, limit):
+def check_stop_and_jerk(plan, limit, *, inherited=None):
     """Check both sides of each knot and the interior vertex of quadratic jerk."""
     v, a = plan.knot_velocity, plan.knot_acceleration
     if not all(np.isfinite(x).all() for x in (v, a, plan.segment_duration_s)):
         raise ValueError("nonfinite trajectory derivatives")
-    if np.any(v[[0, -1]]) or np.any(a[[0, -1]]):
-        raise ValueError("window must start and finish at rest")
+    if inherited is not None:
+        if (not np.array_equal(plan.start,inherited.q) or not np.array_equal(v[0],inherited.dq)
+                or not np.array_equal(a[0],inherited.ddq)):
+            raise ValueError("discontinuous approved handoff")
+    elif np.any(v[0]) or np.any(a[0]):
+        raise ValueError("initial window must start at rest")
+    if np.any(v[-1]) or np.any(a[-1]):
+        raise ValueError("trajectory must finish at rest")
     if not math.isfinite(limit) or limit <= 0:
         raise ValueError("invalid jerk limit")
     dt = plan.segment_duration_s[:, None]

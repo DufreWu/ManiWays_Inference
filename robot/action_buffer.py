@@ -4,30 +4,37 @@ from dataclasses import replace
 import time
 import numpy as np
 
-from realtime import (Boundary, Candidate, Grip, HandoffPlan, Receipt, Segment, Snapshot,
+from realtime import (Boundary, Candidate, Grip, GuardResult, HandoffPlan, Receipt, Segment, Snapshot,
                       STEP, TaskDecision, uid, wire)
 from .trajectory_planner import PlannedTrajectory, validate_trajectory
 from .trajectory_safety import check_window
 
 
 def checked_command(plan, approved, cfg, live):
-    """Serialize approved knots without refitting. Keep existing stationary-end gate."""
-    if (approved.verdict != "ACCEPT" or approved.stop or approved.events != plan.events
-            or len(approved.curve) != len(plan.targets)):
-        raise ValueError("expected approved stationary window with matching events")
+    """Recheck the exact nominal curve and its alternative, stationary-ended suffix."""
+    if (approved.verdict != "ACCEPT" or approved.events != plan.events
+            or len(approved.curve) != len(plan.targets) or len(approved.stop) > 64):
+        raise ValueError("expected approved window with matching events")
+    if approved.stop and (plan.events or not approved.curve):
+        raise ValueError("jaw requires a stationary boundary")
     knots = [plan.boundary]
-    for seg, raw in zip(approved.curve, plan.targets):
+    for i, seg in enumerate((*approved.curve, *approved.stop)):
         if not isinstance(seg, Segment) or seg.duration_ns != STEP:
             raise ValueError("trajectory timing changed")
-        if any(abs(a-b) > cfg["fit_max_error_rad"]+1e-12 for a,b in zip(raw,seg.end.q)):
+        if i < len(plan.targets) and any(abs(a-b) > cfg["fit_max_error_rad"]+1e-12
+                                         for a,b in zip(plan.targets[i],seg.end.q)):
             raise ValueError("fit exceeds configured tolerance")
-        if any(abs(a-b) > cfg["max_delta_rad"] for a,b in zip(knots[-1].q,seg.end.q)):
+        # Existing hardware protection applies to approved knots only.
+        if live and any(abs(a-b) > cfg["max_delta_rad"] for a,b in zip(knots[-1].q,seg.end.q)):
             raise ValueError("joint delta exceeds limit")
         knots.append(seg.end)
     if len(knots) == 1:
         if any(plan.boundary.dq+plan.boundary.ddq) or not plan.events:
             raise ValueError("jaw requires a stationary boundary")
         return None
+    tail = knots[len(plan.targets)]
+    if bool(approved.stop) != any(tail.dq+tail.ddq):
+        raise ValueError("moving tail requires a stop suffix and stationary tail must not drift")
     n = len(knots)-1
     dt = STEP/1e9
     curve = PlannedTrajectory(np.array(knots[0].q), np.array([k.q for k in knots[1:]]),
@@ -39,10 +46,10 @@ def checked_command(plan, approved, cfg, live):
     validate_trajectory(curve, velocity_limit_rad_s=cfg["max_velocity_rad_s"]*.98,
                         acceleration_limit_rad_s2=cfg["max_acceleration_rad_s2"]*.98,
                         low=cfg[mode+"_min"], high=cfg[mode+"_max"])
-    check_window(curve, cfg, live)
+    check_window(curve, cfg, live, inherited=plan.prefix[-1].end if plan.prefix else None)
     return dict(chunk_targets=curve.targets.tolist(), chunk_durations=curve.segment_duration_s.tolist(),
                 chunk_velocities=curve.knot_velocity.tolist(), chunk_accelerations=curve.knot_acceleration.tolist(),
-                gripper_events=[0]*(n-1)+[jaw_code(plan)])
+                gripper_events=[0]*(n-1)+[jaw_code(plan)], stop_steps=len(approved.stop))
 
 
 def jaw_code(plan):
@@ -72,6 +79,9 @@ class ActionBuffer:
         self.started, self.done = set(),set()
         self.requests = set()
         self.curve, self.jaw = (), ()
+        self.stop_curve = ()
+        self.stop_progress = 0
+        self.braking = False
         self.decision = self.candidate = None
         self.grip_result = None
         self.age = int(self.cfg["closed_loop_max_observation_age_s"]*1e9)
@@ -124,23 +134,44 @@ class ActionBuffer:
         p = f.get("closed_loop", {})
         count = len(self.curve)
         x = f["executed_ns"]
+        braking = p.get("braking",False)
+        if p.get("stop_steps",0) != len(self.stop_curve) or (self.braking and not braking):
+            raise ValueError("controller fallback mismatch")
+        if braking:
+            elapsed = f["stop_executed_ns"]
+            if (not self.stop_curve or x != count*STEP
+                    or not self.stop_progress <= elapsed <= len(self.stop_curve)*STEP):
+                raise ValueError("inconsistent braking progress")
+            self.stop_progress = elapsed
         if (not f["progress_valid"] or f["accepted_steps"] != count or x < self.progress
                 or x > count*STEP or f["collision"]):
             raise ValueError("inconsistent controller timeline")
         status = p.get("state","idle")
         if status == "completed" and x != count*STEP:
             raise ValueError("incomplete execution")
+        nominal_ns = f["progress_ns"]-self.stop_progress
         if x != self.progress:
             self.progress = x
             for w,(start,end) in self.windows.items():
                 if (start < x or start == end == x) and w not in self.started:
                     self.started.add(w)
-                    self.emit("STARTED", w, t_ns=f["progress_ns"]-(x-start))
+                    self.emit("STARTED", w, t_ns=nominal_ns-(x-start))
                 if start < x <= end:
-                    self.emit("PROGRESS", w, t_ns=f["progress_ns"])
+                    self.emit("PROGRESS", w, t_ns=nominal_ns)
                 if end <= x and w not in self.done:
                     self.done.add(w)
-                    self.emit("COMPLETED", w, t_ns=f["progress_ns"]-(x-end))
+                    self.emit("COMPLETED", w, t_ns=nominal_ns-(x-end))
+        if braking:
+            if not self.braking:
+                self.braking = True
+                self.candidate = None
+                self.emit("BRAKING", t_ns=f["progress_ns"]-self.stop_progress)
+            if status == "completed":
+                if self.stop_progress != len(self.stop_curve)*STEP:
+                    raise ValueError("incomplete fallback")
+                status = "braked"
+            else:
+                status = "braking"
         if self.grip_result and self.grip_result.is_grasped and not f["gripper_is_grasped"]:
             raise ValueError("grasp lost")
         if (self.jaw and status == "completed" and not self.grip_result
@@ -155,12 +186,13 @@ class ActionBuffer:
         if self.grip_result:
             f.update(event_id=self.grip_result.event_id, result=self.grip_result.result)
         f.update(run_id=self.run_id,queue_version=self.version)
-        handoff = f["progress_ns"]+count*STEP-x if count else 0
+        handoff = nominal_ns+count*STEP-x if count else 0
         deadline = min(now+self.age,handoff-self.reserve) if count else now+self.age
-        free = 0 if self.jaw or status == "completed" else p.get("capacity",2)-p.get("depth",0)
+        free = 0 if self.jaw or braking or status == "completed" else p.get("capacity",2)-p.get("depth",0)
         boundary = self.curve[-1].end if count else Boundary(f["q_d"])
         snap = Snapshot(self.task_id,self.run_id,self.version,x,count,free,boundary,handoff,
-                        deadline,self.curve[x//STEP:],self.jaw,status,f["state_id"])
+                        deadline,self.curve[x//STEP:],self.jaw,status,f["state_id"],self.reserve,
+                        len(self.stop_curve),self.stop_progress)
         self.history.append((now,snap))
         return f,snap
 
@@ -193,6 +225,7 @@ class ActionBuffer:
             self.run_id, self.decision = uid(), decision
             self.version += 1
             self.curve, self.jaw, self.progress = (), (), 0
+            self.stop_curve, self.stop_progress, self.braking = (), 0, False
             self.started, self.done, self.windows = set(),set(),{}
             self.candidate = self.grip_result = None
             self.emit("RUN")
@@ -217,6 +250,7 @@ class ActionBuffer:
              frozen.boundary,frozen.prefix,frozen.handoff_ns,frozen.deadline_ns) !=
             (c.run_id,c.queue_version,c.executed_ns,c.accepted_steps,
              plan.boundary,plan.prefix,plan.handoff_ns,plan.deadline_ns)
+             or plan.stop_reserve_ns != frozen.stop_reserve_ns
              or c.t_obs > self.now()+5_000_000 or frozen.remaining_ns != (plan.first_row-1)*STEP
              or len(plan.targets) > self.cfg["closed_loop_execution_window_steps"]):
             raise ValueError("invalid observation boundary")
@@ -250,10 +284,12 @@ class ActionBuffer:
         # No controller lock across A's fit, geometry checks or curve validation.
         approved = self.guard.prepare(plan,plan.boundary,f,self.cfg["collision_scene"],decision)
         if approved.verdict != "ACCEPT":
+            if approved.verdict == "REJECT" and self.stop_curve:
+                return GuardResult("REJECT", approved.reason)
             if approved.verdict != "REJECT":
                 self.request_stop(approved.verdict+" "+approved.reason)
             raise ValueError(approved.verdict+" "+approved.reason)
-        approved = replace(approved,curve=tuple(approved.curve),events=tuple(approved.events))
+        approved = replace(approved,curve=tuple(approved.curve),events=tuple(approved.events),stop=tuple(approved.stop))
         cmd = checked_command(plan,approved,self.cfg,self.live)
         token = Candidate(uid(),plan.window_id,plan.deadline_ns,plan.boundary)
         self.log(dict(stage="approved", t_ns=self.now(), task_id=self.task_id, run_id=plan.context.run_id,
@@ -275,17 +311,23 @@ class ActionBuffer:
                 raise ValueError("candidate mismatch")
             self.verify(plan)
             b._allow_motion()
-            deadline = token.expires_ns if self.live else time.monotonic_ns()+token.expires_ns-self.now()
+            remaining = token.expires_ns - self.now()
+            if remaining <= 0:
+                raise TimeoutError("candidate expired during commit verification")
+            deadline = token.expires_ns if self.live else time.monotonic_ns()+remaining
             if cmd:
                 b.controller.queue_trajectory(cmd,list(plan.boundary.q),deadline)
                 b._queue_window_ids.append(window_id)
-                b._simulator_queue_endpoint = cmd["chunk_targets"][-1]
+                b._simulator_queue_endpoint = list(approved.curve[-1].end.q)
                 if not self.live:
-                    b._simulator_queue_segments += len(approved.curve)
+                    for _ in self.stop_curve:
+                        b._simulator_queue_durations.pop()
+                    b._simulator_queue_segments += len(approved.curve)+len(approved.stop)-len(self.stop_curve)
                     b._simulator_queue_durations.extend(cmd["chunk_durations"])
             elif b.controller._request(f"tail-event {jaw_code(plan)} {deadline}") != "armed":
                 raise ValueError("missed jaw boundary")
             start = len(self.curve)*STEP
+            self.stop_curve = approved.stop
             self.curve += approved.curve
             self.windows[window_id] = (start,len(self.curve)*STEP)
             if plan.events:

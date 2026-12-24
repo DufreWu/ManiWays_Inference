@@ -3,7 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 import time
 
-from realtime import Context, HandoffPlan, STEP, uid, selection
+from realtime import Context, GuardResult, HandoffPlan, STEP, uid, selection
+from .buffers import IdleGripStale, STARTUP_GRIP_WAIT_NS
 
 
 def handoff(block, snapshot, decision, grip, cfg):
@@ -20,17 +21,13 @@ def handoff(block, snapshot, decision, grip, cfg):
             continue
         if e.kind not in decision.allowed_grip:
             raise ValueError("unauthorized jaw event")
-        value = block.grip_intent[e.row-1]
-        if (value > cfg["gripper_close_threshold"] if e.kind == "close"
-                else value < cfg["gripper_open_threshold"]):
-            raise ValueError("jaw event contradicts prediction")
         if events and events[-1].row >= e.row:
             raise ValueError("unordered jaw events")
         committed[e.event_id] = e
         events.append(e)
     first, count, barrier = selection(c, events, grip.last_row, cfg["closed_loop_execution_window_steps"])
     return HandoffPlan(c, uid(), snapshot.handoff_ns, snapshot.deadline_ns, snapshot.boundary,
-                       snapshot.prefix, first, block.q_abs[first-1:first-1+count], barrier)
+                       snapshot.prefix, first, block.q_abs[first-1:first-1+count], barrier, snapshot.stop_reserve_ns)
 
 
 class Scheduler:
@@ -46,6 +43,8 @@ class Scheduler:
         self.stage, self.run_id = "idle", ""
         self.last_progress = -1
         self.max_latency = 0
+        self.startup_wait = None
+        self.alignment_wait = None
         self.seen = set()
         self.version = 0
         self.result = None
@@ -70,6 +69,20 @@ class Scheduler:
         self.stage, self.reason, self.sent = "stop", reason, self.now()
         self.pending = self.stop_worker.submit(self.control.request_stop, reason)
         self.record("stop_requested", reason=reason, decision=self.decision)
+
+    def finish_approved(self, snapshot, reason):
+        """Stop prefetching. The controller already owns the stationary-ended fallback."""
+        if (not snapshot.stop_steps or snapshot.run_id != self.run_id
+                or snapshot.queue_version != self.version or self.wait_grip
+                or not self.decision.allow_motion or self.stage in ("commit","lookup","permit")):
+            return self.stop(reason)
+        if self.pending:
+            self.pending.cancel()
+        self.pending = self.ctx = None
+        self.stage = "fallback"
+        self.fallback_reason = reason
+        self.fallback_deadline = snapshot.handoff_ns + snapshot.stop_steps*STEP + 100_000_000
+        self.record("fallback", reason=reason, snapshot=snapshot)
 
     def tick(self):
         if self.result:
@@ -97,7 +110,20 @@ class Scheduler:
         t = self.now()
         if self.abort.is_set() or self.streams.failure:
             return self.stop(str(self.streams.failure or "operator"))
-        f = self.streams.states.at(t)
+        if self.startup_wait is not None and t-self.startup_wait >= STARTUP_GRIP_WAIT_NS:
+            return self.stop("initial gripper feedback timeout")
+        try:
+            f = self.streams.states.at(t)
+        except IdleGripStale:
+            if self.stage != "idle" or self.run_id or self.pending or self.decision is not None:
+                raise
+            if self.startup_wait is None:
+                self.startup_wait = t
+                self.record("initial_grip_wait")
+            return
+        if self.startup_wait is not None:
+            self.record("initial_grip_fresh", elapsed_ns=t-self.startup_wait)
+            self.startup_wait = None
         if f.fault:
             return self.stop(f.fault)
         s = f.snapshot
@@ -114,6 +140,9 @@ class Scheduler:
             if not self.beat and t-self.last_beat >= 100_000_000:
                 self.beat = self.emergency.submit(self.control.heartbeat)
                 self.last_beat = t
+        # A queued success must not erase a timeout before the scheduler sees it.
+        if self.wait_grip and t >= self.grip_deadline:
+            return self.stop("gripper timeout")
         events = []
         for e in f.receipts:
             if e.task_id == s.task_id and e.run_id == self.run_id and e.receipt_id not in self.seen:
@@ -128,6 +157,9 @@ class Scheduler:
                 if e.kind == "GRIP":
                     if not self.wait_grip or e.event_id != self.wait_grip.event_id:
                         continue
+                    if (e.window_id != self.plan.window_id or e.queue_version != self.version
+                            or e.t_ns >= self.grip_deadline):
+                        return self.stop("invalid gripper receipt")
                     if e.result != "OK" or e.is_grasped != (self.wait_grip.kind == "close"):
                         return self.stop("gripper failed")
                     self.wait_grip = None
@@ -136,6 +168,14 @@ class Scheduler:
         old, self.decision = self.decision, d
         if d.stop_reason:
             return self.stop(d.stop_reason)
+        if self.stage == "fallback":
+            if (old != d or s.queue_version != self.version or s.run_id != self.run_id
+                    or not s.stop_steps or t >= self.fallback_deadline):
+                return self.stop("fallback feedback invalid or expired")
+            if s.state == "braked":
+                self.record("fallback_complete", stop_executed_ns=s.stop_executed_ns)
+                return self.stop(self.fallback_reason)
+            return
         if old != d:
             self.record("decision", decision=d)
             if old and d.phase_version <= old.phase_version:
@@ -148,26 +188,25 @@ class Scheduler:
         if self.ctx and self.stage not in ("commit","lookup") and (
                 self.ctx.run_id != s.run_id or self.ctx.queue_version != s.queue_version):
             return self.stop("in-flight version invalidated")
-        if self.wait_grip and t >= self.grip_deadline:
-            return self.stop("gripper timeout")
-        if self.ctx and t >= self.snap.deadline_ns and self.stage not in ("commit","lookup"):
-            return self.stop("continuation deadline expired")
+        if self.ctx and t >= self.snap.deadline_ns:
+            if self.stage in ("commit", "lookup"):
+                return self.stop("commit confirmation deadline expired")
+            return self.finish_approved(s,"continuation deadline expired")
         if self.pending:
-            if self.stage == "commit" and not self.pending.done() and (t-self.sent >= self.cfg["commit_timeout_ns"]
-                                            or t >= self.snap.deadline_ns):
+            if (self.stage == "commit" and not self.pending.done()
+                    and t-self.sent >= self.cfg["commit_timeout_ns"]):
                 return self.query()
-            if (self.stage == "lookup" and t >= self.snap.deadline_ns
-                    and not self.pending.done()):
-                raise TimeoutError("commit confirmation deadline expired")
             if self.stage in ("lookup","begin","permit") and t-self.sent >= self.age:
                 raise TimeoutError("control reply timeout")
             if not self.pending.done():
                 return
             try:
                 value = self.pending.result()
-            except Exception:
+            except Exception as exc:
                 if self.stage == "commit":
                     return self.query()
+                if self.stage == "infer" and isinstance(exc, TimeoutError):
+                    return self.finish_approved(s,"inference timeout")
                 raise
             self.pending = None
             self.record(self.stage+"_done", elapsed_ns=t-self.sent)
@@ -182,9 +221,11 @@ class Scheduler:
                     raise ValueError("unexpected permit version")
             else:
                 self.consume(value, s, d)
-            if not self.pending:
+            if not self.pending and self.stage != "fallback":
                 self.stage = "idle"
             return
+        if self.alignment_wait is not None and t >= self.alignment_wait[1]:
+            return self.finish_approved(s,"alignment deadline expired")
         if self.wait_grip or not d.allow_motion:
             return
         if not self.run_id or (s.run_id == self.run_id and s.state == "completed"):
@@ -201,10 +242,17 @@ class Scheduler:
         if s.accepted_steps:
             lead = max(self.cfg["closed_loop_prefetch_steps"]*STEP, self.max_latency*5//4)
             if t >= s.deadline_ns:
-                return self.stop("no continuation margin")
-            if (not s.free or s.remaining_ns > lead or s.executed_ns <= self.last_progress
-                    or s.executed_ns % STEP):
+                return self.finish_approved(s,"no continuation margin")
+            if not s.free or s.remaining_ns > lead or s.executed_ns <= self.last_progress:
                 return
+            if s.executed_ns % STEP:
+                if self.alignment_wait is None:
+                    self.alignment_wait = (t, s.deadline_ns)
+                    self.record("alignment_wait", executed_ns=s.executed_ns, deadline_ns=s.deadline_ns)
+                return
+            if self.alignment_wait is not None:
+                self.record("aligned", elapsed_ns=t-self.alignment_wait[0], executed_ns=s.executed_ns)
+                self.alignment_wait = None
         self.snap = s
         self.ctx = Context(s.task_id, s.run_id, uid(), t, f.state_id, s.queue_version,
                            d.phase_version, s.executed_ns, s.accepted_steps)
@@ -226,8 +274,12 @@ class Scheduler:
         if not d.allow_motion or c.phase_version != d.phase_version or c.run_id != s.run_id:
             raise ValueError("stale phase or run")
         if self.stage in ("lookup", "commit"):
+            if self.now() >= self.snap.deadline_ns:
+                raise TimeoutError("commit confirmation deadline expired")
             if (not value or value.kind != "ACCEPTED" or value.queue_version != c.queue_version+1
-                    or value.t_ns >= self.snap.deadline_ns or (value.task_id,value.run_id,value.window_id)
+                    or not c.t_obs <= value.t_ns < self.snap.deadline_ns
+                    or s.queue_version not in (c.queue_version, value.queue_version)
+                    or (value.task_id,value.run_id,value.window_id)
                     != (c.task_id,c.run_id,self.plan.window_id)):
                 raise ValueError("unconfirmed commit")
             latency = self.now()-c.t_obs
@@ -256,16 +308,27 @@ class Scheduler:
                 raise ValueError("foreign prediction")
             self.record("prediction", block=value)
             grip = self.manager.plan_grip(value, d, self.snap.events)
+            # A receives every finite intent. Hardware stays gated pending jaw validation.
+            if self.task.get("live"):
+                if any(abs(g) > 1 for g in value.grip_intent):
+                    raise ValueError("unvalidated hardware grip intent")
+                for event in grip.events:
+                    g = value.grip_intent[event.row-1]
+                    if (g > self.cfg["gripper_close_threshold"] if event.kind == "close"
+                            else g < self.cfg["gripper_open_threshold"]):
+                        raise ValueError("hardware jaw event contradicts prediction")
             self.plan = handoff(value, self.snap, d, grip, self.cfg)
             self.record("plan", plan=self.plan)
             self.submit("prepare", self.control.prepare, self.plan)
         elif self.stage == "prepare":
+            if isinstance(value, GuardResult) and value.verdict == "REJECT":
+                return self.finish_approved(s, "REJECT "+value.reason)
             if (value.window_id != self.plan.window_id or value.boundary != self.plan.boundary
                     or self.now() >= value.expires_ns):
                 raise ValueError("stale candidate")
             budget = (self.now()-c.t_obs)*5//4 + self.cfg["continuation_reserve_ns"]
             if not self.plan.events and budget >= len(self.plan.targets)*STEP:
-                raise TimeoutError("processing exceeds window budget")
+                return self.finish_approved(s,"processing exceeds window budget")
             self.record("candidate", candidate=value)
             self.submit("commit", self.control.commit, value.candidate_id, c.queue_version, value.window_id)
 

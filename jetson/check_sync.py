@@ -8,7 +8,7 @@ import numpy as np
 from realtime import CAMERAS
 
 from common import config
-from .buffers import ObservationProcessor, Streams
+from .buffers import ObservationProcessor, Streams, STARTUP_GRIP_WAIT_NS
 from .camera_capture import Cameras
 from .robot_client import RobotClient
 
@@ -28,7 +28,11 @@ class ProbeStreams(Streams):
         received = self.now()
         self.record_state(state, received)
         self.timings["state_request"].append(received-started)
-        return self.push_feedback(state, received)
+        interval = self.push_feedback(state, received)
+        sample, issues = self.states.inspect_at(received)
+        if not issues and sample.state_id == state["state_id"] and not sample.fault:
+            self.timings["fresh_arrival"].append(received)
+        return interval
 
     def capture(self):
         started = self.now()
@@ -74,6 +78,7 @@ def probe(stream, samples=100):
     usable = 0
     last = None
     last_grip = None
+    misses = []
     start = time.monotonic()
     initial = stream.index
     for _ in range(samples):
@@ -96,6 +101,8 @@ def probe(stream, samples=100):
             counts["image_over_100ms"] += age > 100_000_000
             counts["skew_over_40ms"] += skew > 40_000_000
         state, issues = stream.states.inspect_at(t)
+        if isinstance(stream, ProbeStreams) and issues == ("grip_stale",):
+            misses.append(t)
         counts.update(issues)
         counts["stale_state"] += bool(issues)
         if state is None:
@@ -123,7 +130,18 @@ def probe(stream, samples=100):
           f"capture_hz={(stream.index-initial)/(time.monotonic()-start):.1f}")
     print(f"latest_views_and_state_ok={counts['joint_ok']}/{samples}")
     if isinstance(stream, ProbeStreams):
-        values.update({key:list(series) for key, series in stream.timings.copy().items() if series})
+        # Observe availability without pausing or modifying the raw 20 Hz ticks.
+        if misses and stream.now() < misses[-1]+STARTUP_GRIP_WAIT_NS:
+            stream.stop.wait(STARTUP_GRIP_WAIT_NS/1e9)
+        fresh = iter(stream.timings["fresh_arrival"][:])
+        arrival = next(fresh, None)
+        for t in misses:
+            while arrival is not None and arrival <= t:
+                arrival = next(fresh, None)
+            if arrival is not None and arrival-t < STARTUP_GRIP_WAIT_NS:
+                values["fresh_after_miss"].append(arrival-t)
+        print(f"fresh_within_10ms={len(values.get('fresh_after_miss', []))}/{len(misses)}")
+        values.update({key:list(series) for key, series in stream.timings.copy().items() if series and key != "fresh_arrival"})
         gaps = values.get("grip_unavailable", [])
         print(f"grip_gaps={len(gaps)} over_5ms={sum(g > 5_000_000 for g in gaps)} "
               f"over_10ms={sum(g > 10_000_000 for g in gaps)} "
@@ -157,7 +175,18 @@ def main():
     parser.add_argument("--trace-jsonl", help="new file for raw read-only RTX results, without images")
     parser.add_argument("--replay-tasks", type=int, help="replay one frozen A033 input across N read-only tasks")
     parser.add_argument("--seed-probe", action="store_true", help="frozen 2x2 A033 seed test on RTX 8002")
+    parser.add_argument("--shadow", action="store_true", help="check fresh A033 windows locally with a Mock guard")
+    parser.add_argument("--live-probe", action="store_true", help="fresh frames on read-only RTX 8002, seeds 0/0")
+    parser.add_argument("--audit-dir", help="save six verified PNGs and first full-history result for seeds 0/0")
     args = parser.parse_args()
+    if args.shadow and (not args.trace_jsonl or args.standard_rdt or args.seed_probe or args.replay_tasks):
+        parser.error("--shadow needs fresh A033 --rtx N and --trace-jsonl")
+    if args.live_probe and (not args.rtx or args.standard_rdt or args.seed_probe or args.replay_tasks is not None):
+        parser.error("--live-probe requires --rtx without frozen replay or standard RDT")
+    if args.audit_dir:
+        from pathlib import Path
+        if not args.seed_probe or Path(args.audit_dir).exists():
+            parser.error("--audit-dir requires --seed-probe and a new directory")
     if args.seed_probe:
         if args.replay_tasks is not None or not args.rtx or args.rtx < 2:
             parser.error("--seed-probe requires --rtx N >= 2 and sets its own replay count")
@@ -184,7 +213,7 @@ def main():
         if args.rtx:
             from .rtx_probe import check_service, run
             try:
-                service = check_service(net, standard=args.standard_rdt, seed_probe=args.seed_probe)
+                service = check_service(net, standard=args.standard_rdt, seed_probe=args.seed_probe or args.live_probe)
             except RuntimeError as exc:
                 raise SystemExit(str(exc)) from None
         with closing(Cameras(camera_cfg, True)) as cameras:
@@ -195,7 +224,8 @@ def main():
                               low_latency=args.low_latency) as stream:
                 if args.rtx:
                     return run(stream, net, args.rtx, service=service, standard=args.standard_rdt,
-                               trace=args.trace_jsonl, replay_tasks=args.replay_tasks, seed_probe=args.seed_probe)
+                               audit_dir=args.audit_dir, shadow=args.shadow,
+                               trace=args.trace_jsonl, replay_tasks=args.replay_tasks, seed_probe=args.seed_probe or args.live_probe)
                 return probe(stream, args.samples)
     print("All view timings in ms, ordered front / left / wrist.")
     instruction = config("model")["instruction"]

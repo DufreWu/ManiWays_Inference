@@ -110,6 +110,36 @@ class Simulation:
                 self.frame()
             self.tick()
 
+    def moving_guard(self, plan, *_):
+        # Synthetic C² join and a separately checked brake. Never used on hardware.
+        knots = [Segment(Boundary(q)) for q in plan.targets]
+        if plan.events:
+            return GuardResult("ACCEPT",curve=tuple(knots),events=plan.events)
+        q = knots[-1].end.q
+        knots[-1] = Segment(Boundary(q,(.0001,)*7,(.001,)*7))
+        brake = Segment(Boundary(tuple(x+.00001 for x in q)))
+        return GuardResult("ACCEPT",curve=tuple(knots),stop=(brake,))
+
+    def continuous(self, windows):
+        if windows < 1 or self.modules.close:
+            raise ValueError("expected positive windows without jaw fixture")
+        self.modules.prepare = self.moving_guard
+        self.until(lambda: self.scheduler.version == 2)
+        for i in range(1,windows):
+            self.advance(26 if i==1 else 32)
+            self.until(lambda: self.scheduler.version == i+2)
+        # Refuse the next window, leaving the last approved fallback armed.
+        self.modules.prepare = lambda *a: GuardResult("REJECT","end of mock input")
+        self.advance(26 if windows == 1 else 32)
+        self.until(lambda: self.scheduler.stage == "fallback")
+        self.advance(7)
+        self.until(lambda: self.scheduler.result)
+        if (len(self.control.committed) != windows or self.control.progress != windows*32*STEP
+                or self.control.stop_progress != STEP or self.scheduler.result["stop"] != "CONFIRMED"
+                or self.backend.q != list(self.control.stop_curve[-1].end.q)):
+            raise RuntimeError("continuous mock verification failed")
+        return self.scheduler.result
+
     def run(self):
         self.until(lambda: self.scheduler.version==2)
         def delayed(obs):
@@ -133,18 +163,24 @@ class Simulation:
 
     def close(self):
         self.resume.set()
-        self.scheduler.close()
-        self.backend.close()
+        try:
+            if not self.scheduler.result:
+                self.scheduler.stop("simulation shutdown")
+                self.until(lambda: self.scheduler.result)
+        finally:
+            self.scheduler.close()
+            self.backend.close()
 
 
 if __name__ == "__main__":
     from .realtime_log import Journal
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--close",action="store_true")
+    parser.add_argument("--windows", type=int, help="stress moving handoffs and final fallback")
     args = parser.parse_args()
     with Journal(ROOT/"build"/(uid()+".jsonl")) as log:
         sim = Simulation(args.close,log)
         try:
-            print(sim.run(),log.path)
+            print(sim.run() if args.windows is None else sim.continuous(args.windows),log.path)
         finally:
             sim.close()

@@ -540,7 +540,7 @@ class PickCubeModel:
             raise ModelInferenceError(str(exc)) from exc
 
     @staticmethod
-    def _absolute_to_deltas(actions, q):
+    def _absolute_h64(actions):
         values = np.asarray(actions, dtype=np.float64)
         if values.shape != (64, 8):
             raise ModelInferenceError(
@@ -548,6 +548,11 @@ class PickCubeModel:
             )
         if not np.isfinite(values).all():
             raise ModelInferenceError("PickCube policy returned non-finite actions")
+        return values
+
+    @staticmethod
+    def _absolute_to_deltas(actions, q):
+        values = PickCubeModel._absolute_h64(actions)
         targets = values[:, :7]
         previous = np.asarray(q, dtype=np.float64)
         deltas = np.empty_like(targets)
@@ -599,6 +604,7 @@ class PickCubeModel:
         camera_metadata=None,
         image_history=None,
         gripper_position_m=None,
+        *, absolute_h64=False,
     ):
         if instruction != self.expected_instruction:
             raise ModelInferenceError(
@@ -623,6 +629,8 @@ class PickCubeModel:
             except Exception as exc:
                 raise ModelInferenceError(f"PickCube inference failed: {exc}") from exc
             self._check_style()
+        if absolute_h64:
+            return self._absolute_h64(actions).tolist()
         return self._absolute_to_deltas(actions, q)
 
 

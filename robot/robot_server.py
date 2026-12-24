@@ -177,13 +177,20 @@ class ControllerBridge:
         velocities = plan["chunk_velocities"]
         accelerations = plan["chunk_accelerations"]
         events = plan.get("gripper_events", [0] * len(targets))
-        values = [*joints(start_q), str(len(targets))]
+        backup = plan.get("stop_steps", 0)
+        if backup and (deadline is None or not 1 <= backup < len(targets)):
+            raise ValueError("invalid fallback size")
+        values = [*joints(start_q), str(len(targets)-backup)]
+        if backup:
+            values.append(backup)
         for index, target in enumerate(targets):
             segment = [durations[index], *target,
                        *velocities[index], *velocities[index + 1],
                        *accelerations[index], *accelerations[index + 1]]
             values.extend([*segment, events[index]])
         prefix = "queue " if deadline is None else f"commit {deadline} "
+        if backup:
+            prefix = f"commit-stop {deadline} "
         line = self._request(prefix + " ".join(map(str, values)))
         if not line.startswith("queued "):
             raise RuntimeError(f"controller rejected queued trajectory: {line}")
@@ -199,13 +206,21 @@ class ControllerBridge:
         if line.startswith("error "):
             raise RuntimeError(f"closed-loop controller failed: {line[6:]}")
         fields = line.split()
-        if len(fields) != 8 or fields[0] not in ("active", "completed", "idle"):
+        if len(fields) not in (8,10) or fields[0] not in ("active", "completed", "idle"):
             raise RuntimeError(f"controller returned invalid closed-loop status: {line}")
+        accepted, executed = int(fields[5]), float(fields[6])
+        suffix = int(fields[8]) if len(fields) == 10 else 0
+        braking = len(fields) == 10 and fields[9] == "1"
+        if (len(fields) == 10 and (fields[9] not in ("0","1") or not 1 <= suffix <= 64)
+                or not 0 <= executed <= accepted + (suffix if braking else 0)
+                or braking and executed < accepted):
+            raise RuntimeError("invalid fallback progress")
         return {
             "state": fields[0], "depth": int(fields[1]), "capacity": int(fields[2]),
             "accepted_windows": int(fields[3]), "completed_windows": int(fields[4]),
-            "accepted_steps": int(fields[5]), "executed_steps": float(fields[6]),
-            "remaining_s": float(fields[7]),
+            "accepted_steps": accepted, "executed_steps": min(executed,accepted),
+            "remaining_s": float(fields[7]), "stop_steps": suffix, "braking": braking,
+            "stop_executed_steps": executed-accepted if braking else 0,
         }
 
     def signal_stop(self):
@@ -417,10 +432,12 @@ class RobotBackend:
                           progress_ns=getattr(self.controller, "progress_ns", 0) or arm_ns,
                           accepted_steps=0, executed_ns=0, progress_valid=True)
             if self.controller and progress is not None:
-                executed = round(progress.get("executed_steps", 0)*50_000_000)
+                executed = round((progress.get("executed_steps", 0)+progress.get("stop_executed_steps",0))*50_000_000)
                 sampled = getattr(self.controller, "executed_ns", executed) if self.mode == "hardware" else executed
-                result.update(accepted_steps=progress.get("accepted_steps", 0),
-                              executed_ns=sampled, progress_valid=abs(sampled-executed)<=5_000_000)
+                accepted = progress.get("accepted_steps",0)
+                brake_ns = max(0,sampled-accepted*50_000_000) if progress.get("braking") else 0
+                result.update(accepted_steps=accepted, stop_executed_ns=brake_ns,
+                              executed_ns=sampled-brake_ns, progress_valid=abs(sampled-executed)<=5_000_000)
                 result["closed_loop"] = progress
             return result
 

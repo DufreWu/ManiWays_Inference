@@ -99,6 +99,9 @@ def infer(http, url, observation, timeout_s):
             pass
         raise RuntimeError(f"inference server failed ({exc.code}): {detail}") from exc
     except (URLError, TimeoutError, OSError) as exc:
+        import socket
+        if isinstance(getattr(exc, "reason", exc), (socket.timeout, TimeoutError)):
+            raise TimeoutError(f"inference timeout after {timeout_s:.1f}s") from exc
         raise RuntimeError(f"inference request failed after {timeout_s:.1f}s: {exc}") from exc
 
 

@@ -22,6 +22,19 @@ class Contract(unittest.TestCase):
 
 
 class BufferTests(unittest.TestCase):
+    def test_progress_poll_all_controller_phases(self):
+        from jetson.buffers import progress_poll_ns
+        for phase in range(50):
+            x = phase * 1_000_000
+            for _ in range(4):
+                interval = progress_poll_ns(x)
+                self.assertTrue(5_000_000 <= interval <= 20_000_000)
+                x += interval
+                if x % STEP == 0:
+                    break
+            self.assertEqual(x % STEP,0)
+            self.assertLessEqual(x-phase*1_000_000,54_000_000)
+
     def test_retained_pixels_and_gaps(self):
         import numpy as np
         from jetson.buffers import ImageBuffer
@@ -66,7 +79,7 @@ def reply(obs):
 
 
 class Policy(unittest.TestCase):
-    def test_out_of_range_never_produces_a_block_or_hides_style_change(self):
+    def test_raw_grip_preserved_and_legacy_command_still_rejected(self):
         from realtime import CAMERAS
         from jetson.rdt_async import AsyncRDT
         from jetson.closed_loop import GripperRangeError
@@ -85,12 +98,39 @@ class Policy(unittest.TestCase):
         ctx = Context("t","r","first",100,"s",1,1,0,0)
         obs = dict(images=images, image_history=[None,images], state_id="s",
                    camera_order=CAMERAS, q=[.4]*7)
+        block = model.predict_async(obs,ctx).result(1)
+        self.assertEqual(block.grip_intent[1:3], (1.0001757144927979,-1.02))
+        from jetson.closed_loop import validate_reply
         with self.assertRaisesRegex(GripperRangeError, "step 2.*invalid_steps=2/64"):
-            model.predict_async(obs,ctx).result(1)
+            validate_reply(predict(dict(id="first",task_id="t",context={},camera_order=CAMERAS)),
+                           request_id="first",task_id="t",interval_s=.05)
         obs["image_history"][0] = images
         with self.assertRaisesRegex(ValueError, "style z changed"):
             model.predict_async(obs,replace(ctx, request_id="second")).result(1)
 
+
+    def test_h64_format_negotiation(self):
+        from realtime import ABSOLUTE_H64, CAMERAS
+        from jetson.maniways_h64_adapter import absolute_h64, native_h64_actions
+        from server.vla_model import PickCubeModel
+        q = [.5]*7
+        rows = [[.1+i*.001]*7+[(-1)**i*1.003] for i in range(64)]
+        msg = reply(dict(id="a",task_id="t",camera_order=CAMERAS,context={}))
+        msg["actions"] = PickCubeModel._absolute_to_deltas(rows,q)
+        legacy = absolute_h64(msg,q)
+        msg.update(actions=rows,type=ABSOLUTE_H64,action_semantics=ABSOLUTE_H64)
+        direct = absolute_h64(msg,q)
+        for k,row in enumerate(direct):
+            self.assertEqual(row,tuple(rows[k]))
+            for a,b in zip(row,legacy[k]):
+                self.assertAlmostEqual(a,b)
+        with self.assertRaises(ValueError):
+            native_h64_actions(msg)
+        with self.assertRaises(ValueError):
+            absolute_h64(dict(msg,type="joint_delta_rad_plus_gripper"),q)
+        msg["actions"][63][7] = float("nan")
+        with self.assertRaises(ValueError):
+            absolute_h64(msg,q)
 
     def test_async_three_requests(self):
         from realtime import CAMERAS
@@ -115,6 +155,20 @@ class Policy(unittest.TestCase):
 
 
 class Timing(unittest.TestCase):
+    def test_handoff_carries_moving_boundary_and_reserve(self):
+        from realtime import Block, Snapshot, GripPlan
+        from jetson.scheduler import handoff
+        ctx = Context("t","r","id",100,"s",3,1,26*STEP,32)
+        boundary = Boundary([.1]*7,[.2]*7,[-.3]*7)
+        snap = Snapshot("t","r",3,26*STEP,32,1,boundary,100+6*STEP,100+5*STEP,
+                        (Segment(boundary),)*6,(),"active","s",STEP)
+        block = Block(ctx,((.4,)*7,)*64,(1.005,)*64,"z",(.1,)*16,"prior",0)
+        plan = handoff(block,snap,TaskDecision("move",1,True),GripPlan(64),
+                       dict(closed_loop_execution_window_steps=32))
+        self.assertEqual((plan.first_row,len(plan.targets)),(7,32))
+        self.assertEqual((plan.boundary,plan.prefix,plan.stop_reserve_ns),(boundary,snap.prefix,STEP))
+        self.assertEqual(unpack(wire(plan)),plan)
+
     def test_select(self):
         from realtime import selection
         c = Context("t","r","i",0,"s",0,1,26*STEP,32)
@@ -146,7 +200,7 @@ class Control(unittest.TestCase):
         self.a.read()
         s = self.a.snapshot_at(self.t)
         c = Context("task",self.run_id,"req",self.t,s.state_id,v,1,0,0)
-        self.plan = HandoffPlan(c,"w",0,s.deadline_ns,s.boundary,(),1,(s.boundary.q,)*3,())
+        self.plan = HandoffPlan(c,"w",0,s.deadline_ns,s.boundary,(),1,(s.boundary.q,)*3,(),s.stop_reserve_ns)
 
     def prepare(self, plan, *args):
         return GuardResult("ACCEPT",curve=tuple(Segment(Boundary(q)) for q in plan.targets))
@@ -169,12 +223,61 @@ class Control(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.a.begin_run("task",self.run_id,self.d)
 
+    def test_guard_knots_committed_without_refit(self):
+        from unittest.mock import patch
+        q = self.plan.boundary.q
+        knots = (Segment(Boundary(q,(.0001,)*7,(.001,)*7)),
+                 Segment(Boundary(q,(-.0001,)*7,(-.001,)*7)),Segment(Boundary(q)))
+        self.b.cfg["fit_max_error_rad"] = .001
+        plan = replace(self.plan,targets=(tuple(x+.0005 for x in q),)*3)
+        seen = []
+        def guard(p,boundary,feedback,scene,decision):
+            seen.append((boundary,feedback["q_d"],p.stop_reserve_ns,decision))
+            return GuardResult("ACCEPT",curve=knots)
+        self.prepare = guard
+        with self.assertRaisesRegex(ValueError,"observation boundary"):
+            self.a.prepare(replace(plan,stop_reserve_ns=1))
+        token = self.a.prepare(plan)
+        self.assertEqual(seen,[(plan.boundary,list(q),self.a.reserve,self.d)])
+        with patch.object(self.b.controller,"queue_trajectory",wraps=self.b.controller.queue_trajectory) as send:
+            self.a.commit(token.candidate_id,1,"w")
+        cmd,start,_ = send.call_args.args
+        self.assertEqual(start,list(q))
+        self.assertEqual(cmd["chunk_targets"],[list(k.end.q) for k in knots])
+        self.assertEqual(cmd["chunk_durations"],[.05]*3)
+        for key,field in (("chunk_velocities","dq"),("chunk_accelerations","ddq")):
+            self.assertEqual(cmd[key],[list(getattr(k,field)) for k in (plan.boundary,*(v.end for v in knots))])
+        self.assertEqual(self.a.curve,knots)
+
+    def test_no_unarmed_moving_tail_or_retiming(self):
+        from robot.action_buffer import checked_command
+        knot = Segment(self.plan.boundary)
+        moving = Segment(replace(knot.end,dq=(.0001,)*7))
+        for end in (moving,replace(knot,duration_ns=STEP+1)):
+            with self.assertRaises(ValueError):
+                checked_command(self.plan,GuardResult("ACCEPT",curve=(knot,knot,end)),self.b.cfg,False)
+        with self.assertRaises(ValueError):
+            checked_command(self.plan,GuardResult("ACCEPT",curve=(knot,knot,moving),stop=(moving,)),
+                            self.b.cfg,False)
+
     def test_deadline(self):
         token = self.a.prepare(self.plan)
         self.t = token.expires_ns
         with self.assertRaises(ValueError):
             self.a.commit(token.candidate_id,1,"w")
         self.assertFalse(self.b._queue_window_ids)
+
+    def test_expiry_during_final_tracking_check(self):
+        token = self.a.prepare(self.plan)
+        original = self.a.tracking
+        def delayed(*args):
+            original(*args)
+            self.t = token.expires_ns
+        self.a.tracking = delayed
+        with self.assertRaisesRegex(TimeoutError, "expired during commit"):
+            self.a.commit(token.candidate_id,1,"w")
+        self.assertFalse(self.b._queue_window_ids)
+        self.assertIsNone(self.a.lookup("w"))
 
     def test_revocation(self):
         token = self.a.prepare(self.plan)
@@ -239,6 +342,96 @@ class Integration(unittest.TestCase):
     def records(self, name):
         return [r for r in self.rows if r["stage"]==name]
 
+    def arm_moving(self):
+        sim,runner = self.setup_sim()
+        sim.modules.prepare = sim.moving_guard
+        sim.until(lambda:runner.version==2)
+        return sim,runner
+
+    def test_continuous_queue_and_stop(self):
+        sim,runner = self.setup_sim()
+        sim.continuous(6)
+        self.assertEqual(len(self.records("accepted")),6)
+        self.assertEqual(len(self.records("fallback_complete")),1)
+        self.assertEqual([r["receipt"].kind for r in self.records("receipt")].count("BRAKING"),1)
+
+    def test_moving_handoff_replaces_fallback(self):
+        sim,runner = self.arm_moving()
+        first = sim.control.stop_curve
+        sim.advance(26)
+        sim.until(lambda:runner.version==3)
+        second = self.records("plan")[1]["plan"]
+        self.assertEqual(second.boundary,sim.control.curve[31].end)
+        self.assertEqual(second.boundary.dq,(.0001,)*7)
+        self.assertEqual(second.boundary.ddq,(.001,)*7)
+        self.assertNotEqual(first,sim.control.stop_curve)
+        sim.advance(7)
+        self.assertEqual(sim.backend.q,list(sim.control.curve[32].end.q))
+        self.assertEqual(sim.backend._simulator_queue_segments,32)
+        self.assertFalse(sim.control.braking)
+
+    def test_fallback_on_guard_reject(self):
+        sim,runner = self.arm_moving()
+        sim.modules.prepare = lambda *a: GuardResult("REJECT","unreachable")
+        sim.advance(26)
+        sim.until(lambda:runner.stage=="fallback")
+        sim.advance(7)
+        sim.until(lambda:runner.result)
+        self.assertEqual(sim.backend.q,list(sim.control.stop_curve[-1].end.q))
+        self.assertEqual(sim.control.progress,32*STEP)
+        self.assertEqual(sim.control.stop_progress,STEP)
+        self.assertEqual(len(self.records("fallback_complete")),1)
+        self.assertIn("unreachable",runner.result["reason"])
+        self.assertEqual(runner.result["stop"],"CONFIRMED")
+
+    def test_fallback_during_stalled_prediction(self):
+        sim,runner = self.arm_moving()
+        runner.model.infer = lambda obs: (sim.resume.wait(2),sim.modules.infer(obs))[1]
+        sim.advance(26)
+        sim.until(lambda:runner.stage=="infer")
+        sim.advance(5)
+        self.assertEqual(runner.stage,"fallback")
+        sim.advance(2)
+        sim.until(lambda:runner.result)
+        self.assertEqual(len(sim.control.committed),1)
+        self.assertIn("deadline",runner.result["reason"])
+        self.assertEqual(len(self.records("fallback_complete")),1)
+
+    def test_http_timeout_preserves_timeout_type(self):
+        import socket
+        from urllib.error import URLError
+        from unittest.mock import Mock
+        from jetson.vla_client import infer
+        http = Mock()
+        http.open.side_effect = URLError(socket.timeout("late"))
+        with self.assertRaises(TimeoutError):
+            infer(http,"http://example.invalid/infer",{},.5)
+        http.open.side_effect = URLError("unavailable")
+        with self.assertRaises(RuntimeError):
+            infer(http,"http://example.invalid/infer",{},.5)
+
+    def test_timeout_exception_uses_fallback(self):
+        sim,runner = self.arm_moving()
+        def timeout(obs):
+            raise TimeoutError("late response")
+        runner.model.infer = timeout
+        sim.advance(26)
+        sim.until(lambda:runner.stage=="fallback")
+        sim.advance(7)
+        sim.until(lambda:runner.result)
+        self.assertIn("inference timeout",runner.result["reason"])
+        self.assertEqual(len(self.records("fallback_complete")),1)
+
+    def test_abort_overrides_fallback(self):
+        sim,runner = self.arm_moving()
+        sim.modules.prepare = lambda *a: GuardResult("REJECT","no continuation")
+        sim.advance(26)
+        sim.until(lambda:runner.stage=="fallback")
+        runner.abort.set()
+        sim.until(lambda:runner.result)
+        self.assertEqual(runner.result["reason"],"operator")
+        self.assertFalse(self.records("fallback_complete"))
+
     def test_normal(self):
         from jetson.realtime_log import metrics
         sim,runner = self.setup_sim()
@@ -278,6 +471,199 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.records("commit_uncertain")),1)
         self.assertEqual(len(sim.control.curve),32)
         self.assertEqual(sim.backend.closed_loop_status()["accepted_windows"],1)
+
+    def inject_state(self, sim, **changes):
+        from jetson.buffers import Feedback
+        raw = sim.control.read()
+        raw.update(changes)
+        if "executed_ns" in changes:
+            raw["snapshot"]["executed_ns"] = raw["executed_ns"]
+        sim.states.push(Feedback.from_state(raw,sim.t))
+        sim.scheduler.tick()
+
+    def test_idle_wait_requires_new_feedback(self):
+        sim,runner = self.setup_sim()
+        old = sim.t-101_000_000
+        self.inject_state(sim,grip_ns=old)
+        self.assertIsNone(runner.pending)
+        sim.t += 6_000_000
+        self.inject_state(sim,grip_ns=old)
+        self.assertIsNone(runner.pending)
+        sim.t += 2_000_000
+        sim.tick()
+        self.assertEqual(runner.stage,"begin")
+        self.assertEqual(len(self.records("initial_grip_wait")),1)
+        self.assertEqual(self.records("initial_grip_fresh")[0]["elapsed_ns"],8_000_000)
+
+    def test_idle_grasp_cannot_wait_on_stale_feedback(self):
+        sim,runner = self.setup_sim()
+        self.inject_state(sim,grip_ns=sim.t-100_000_001,gripper_is_grasped=True)
+        self.assertEqual(runner.stage,"stop")
+        self.assertFalse(self.records("initial_grip_wait"))
+
+    def test_idle_fault_cannot_wait_on_stale_feedback(self):
+        sim,runner = self.setup_sim()
+        self.inject_state(sim,grip_ns=sim.t-100_000_001,collision=True)
+        self.assertEqual(runner.stage,"stop")
+        self.assertFalse(self.records("initial_grip_wait"))
+
+    def test_feedback_poll_preserves_reported_fraction(self):
+        from jetson.buffers import Streams
+        sim,runner = self.setup_sim()
+        sim.until(lambda:runner.version==2)
+        streams = Streams(None,None,Mapping(0,1,0),{},"test",low_latency=True)
+        raw = sim.control.read()
+        raw["executed_ns"] = raw["snapshot"]["executed_ns"] = 37_000_000
+        self.assertEqual(streams.push_feedback(raw,sim.t),.013)
+        self.assertEqual(streams.states.at(sim.t).executed_ns,37_000_000)
+        raw["grip_ns"] -= 80_000_000
+        self.assertEqual(streams.push_feedback(raw,sim.t),.005)
+
+    def test_idle_retry_cannot_extend_timeout(self):
+        sim,runner = self.setup_sim()
+        self.inject_state(sim,grip_ns=sim.t-101_000_000)
+        sim.t += 10_000_000
+        sim.until(lambda:runner.result)
+        self.assertIn("gripper feedback timeout",runner.result["reason"])
+        self.assertFalse(self.records("started"))
+
+    def test_active_grip_stale_stops_immediately(self):
+        sim,runner = self.setup_sim()
+        sim.until(lambda:runner.version==2)
+        self.inject_state(sim,grip_ns=sim.t-100_000_001)
+        self.assertEqual(runner.stage,"stop")
+        sim.until(lambda:runner.result)
+        self.assertIn("grip_stale",runner.result["reason"])
+        self.assertFalse(self.records("initial_grip_wait"))
+
+    def test_fractional_progress_waits_for_real_knot(self):
+        sim,runner = self.setup_sim()
+        sim.until(lambda:runner.version==2)
+        sim.advance(25)
+        sim.backend.next_queued_segment()
+        sim.t += STEP+3_000_000
+        self.inject_state(sim,executed_ns=26*STEP+3_000_000)
+        self.assertEqual(len(self.records("sample")),1)
+        self.assertEqual(len(self.records("alignment_wait")),1)
+        sim.backend.next_queued_segment()
+        sim.t += STEP-3_000_000
+        sim.frame()
+        sim.tick()
+        self.assertEqual(self.records("sample")[-1]["context"].executed_ns,27*STEP)
+        self.assertEqual(self.records("aligned")[0]["elapsed_ns"],47_000_000)
+
+    def test_fractional_progress_expires(self):
+        sim,runner = self.setup_sim()
+        sim.until(lambda:runner.version==2)
+        sim.advance(25)
+        sim.backend.next_queued_segment()
+        sim.t += STEP
+        self.inject_state(sim,executed_ns=26*STEP+1)
+        sim.t = self.records("alignment_wait")[0]["deadline_ns"]
+        self.inject_state(sim,executed_ns=26*STEP+2)
+        self.assertEqual(runner.stage,"stop")
+        self.assertIn("alignment deadline",runner.reason)
+        self.assertEqual(len(self.records("sample")),1)
+
+    def test_prefetch_with_660ms_latency(self):
+        sim,runner = self.setup_sim()
+        sim.until(lambda: runner.stage=="infer")
+        sim.t += 660_000_000
+        sim.until(lambda: runner.version==2)
+        self.assertEqual(runner.max_latency,660_000_000)
+        # 825 ms lead. At 850 ms remaining there must still be no new request.
+        sim.advance(15)
+        self.assertEqual(len(self.records("sample")),1)
+        from threading import Event
+        release = Event()
+        self.addCleanup(release.set)
+        runner.model.infer = lambda obs: (release.wait(2),sim.modules.infer(obs))[1]
+        sim.advance(1)
+        sim.until(lambda: runner.stage=="infer")
+        sim.advance(13)
+        self.assertEqual(len(sim.control.committed),1)
+        sim.t += 10_000_000
+        release.set()
+        sim.until(lambda: runner.version==3)
+        plan = self.records("plan")[1]["plan"]
+        self.assertEqual(plan.context.executed_ns,16*STEP)
+        self.assertEqual(plan.first_row,17)
+        self.assertEqual(len(plan.prefix),16)
+        self.assertEqual(len(sim.control.committed),2)
+        self.assertEqual(self.records("accepted")[1]["latency_ns"],660_000_000)
+        self.assertEqual(plan.deadline_ns-sim.t,90_000_000)
+
+    def test_task_manager_receives_raw_intent_and_can_refuse(self):
+        sim,runner = self.setup_sim()
+        def invalid(obs):
+            result = sim.modules.infer(obs)
+            result["actions"][63][7] = 1.0025289
+            return result
+        runner.model.infer = invalid
+        received = []
+        def refuse(prediction, decision, events):
+            received.append(prediction.grip_intent)
+            raise ValueError("manager refused jaw intent")
+        runner.manager.plan_grip = refuse
+        sim.until(lambda: runner.result)
+        self.assertEqual(len(received[0]),64)
+        self.assertEqual(received[0][-1],1.0025289)
+        self.assertIn("manager refused",runner.result["reason"])
+        self.assertEqual(runner.result["stop"],"CONFIRMED")
+        self.assertFalse(self.records("plan"))
+        self.assertFalse(sim.control.committed)
+
+    def test_late_success_after_commit(self):
+        sim,runner = self.setup_sim()
+        sim.until(lambda: runner.stage == "commit")
+        receipt = runner.pending.result(1)
+        self.assertEqual(receipt.kind,"ACCEPTED")
+        sim.t = runner.snap.deadline_ns
+        sim.until(lambda: runner.result)
+        self.assertIn("confirmation deadline",runner.result["reason"])
+        self.assertEqual(runner.result["stop"],"CONFIRMED")
+        self.assertEqual(len(sim.control.committed),1)
+        self.assertFalse(self.records("accepted"))
+
+    def test_late_success_after_lookup(self):
+        sim,runner = self.setup_sim()
+        commit = sim.control.commit
+        def drop(*args):
+            commit(*args)
+            raise TimeoutError("lost ack")
+        sim.control.commit = drop
+        sim.until(lambda: runner.stage == "lookup")
+        self.assertEqual(runner.pending.result(1).kind,"ACCEPTED")
+        sim.t = runner.snap.deadline_ns
+        sim.until(lambda: runner.result)
+        self.assertIn("confirmation deadline",runner.result["reason"])
+        self.assertEqual(len(self.records("commit_uncertain")),1)
+        self.assertEqual(len(sim.control.committed),1)
+        self.assertFalse(self.records("accepted"))
+
+    def test_stale_grip_success(self):
+        self.check_bad_grip(late=True)
+
+    def test_foreign_window_grip_success(self):
+        self.check_bad_grip(late=False)
+
+    def check_bad_grip(self, late):
+        sim,runner = self.setup_sim(True)
+        sim.until(lambda: runner.version==2)
+        sim.advance(26)
+        sim.until(lambda: runner.version==3)
+        sim.advance(5)
+        sim.backend.next_queued_segment()
+        sim.t = runner.grip_deadline if late else sim.t+STEP
+        sim.control.read()
+        receipt = sim.control.grip_result
+        self.assertEqual(receipt.result,"OK")
+        if not late:
+            sim.control.receipts[-1] = replace(receipt,window_id="other")
+        sim.until(lambda: runner.result)
+        self.assertIn("gripper timeout" if late else "invalid gripper receipt",runner.result["reason"])
+        self.assertEqual(runner.result["stop"],"CONFIRMED")
+        self.assertEqual(sim.modules.calls,2)
 
     def test_late_and_stalled(self):
         import threading
@@ -398,7 +784,7 @@ class RTXTransport(unittest.TestCase):
                 self.style_state = dict(z=[.2]*16,source="prior",prior_sampling=dict(seed=prior))
 
             def predict(self,qpos,previous,current):
-                return np.column_stack((np.tile(qpos[:7],(64,1)),np.zeros(64)))
+                return np.column_stack((np.tile(qpos[:7]+.125,(64,1)),np.full(64,1.003)))
 
         policy = Policy()
         with patch.object(PickCubeModel,"_load_policy",return_value=policy):
@@ -409,15 +795,24 @@ class RTXTransport(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}/infer"
-        client = AsyncRDT(lambda obs: infer(build_opener(ProxyHandler({})),url,obs,2))
+        from realtime import ABSOLUTE_H64
+        def request(obs):
+            result = infer(build_opener(ProxyHandler({})),url,obs,2)
+            self.assertEqual(result["action_semantics"],ABSOLUTE_H64)
+            self.assertEqual(result["actions"][63],[.625]*7+[1.003])
+            return result
+        client = AsyncRDT(request)
         self.addCleanup(client.close)
         image = base64.b64encode(cv2.imencode(".png",np.zeros((384,384,3),np.uint8))[1]).decode()
         frame = dict.fromkeys(CAMERAS,image)
         for i in range(3):
             c = Context("t",str(i),str(i),1,"s",1,1,0,0)
-            obs = dict(q=[0]*7,gripper_position_m=.04,state_id="s",instruction="test",
+            obs = dict(q=[.5]*7,gripper_position_m=.04,state_id="s",instruction="test",
                        images=frame,image_history=[frame if i else None,frame],camera_order=CAMERAS)
-            self.assertEqual(client.predict_async(obs,c).result(3).seed,42)
+            block = client.predict_async(obs,c).result(3)
+            self.assertEqual(block.seed,42)
+            self.assertEqual(block.q_abs,((.625,)*7,)*64)
+            self.assertEqual(block.grip_intent,(1.003,)*64)
         self.assertEqual(policy.resets,1)
         server.seed_probe = True
         http = build_opener(ProxyHandler({}))
@@ -583,8 +978,9 @@ class ReadOnlyProbe(unittest.TestCase):
         with redirect_stdout(output):
             benchmark(stream, probe_model, "test", 3)
         text = output.getvalue()
-        self.assertIn("invalid_steps=64/64 raw_range=[1.003, 1.003]", text)
-        self.assertIn("timed=3 gripper_rejected=1 valid_predictions=2", text)
+        self.assertIn("outside_label_range=64/64", text)
+        self.assertIn("timed=3 raw_h64=3 grip_out_of_range_blocks=1 execution=disabled", text)
+        self.assertIn("grip_rows open=0 hold=0 close=128 above=64 below=0", text)
         self.assertIn("warm_total_ms n=2", text)
         self.assertEqual(text.count("z_id="+probe_model.z_id),3)
         self.assertEqual([x is None for x in history], [True,False,False])
@@ -646,6 +1042,87 @@ class StandardProbeTests(unittest.TestCase):
 
 
 class A033Diagnostics(unittest.TestCase):
+    def test_read_only_shadow(self):
+        from realtime import CAMERAS
+        from jetson.shadow import replay
+        cfg = config("robot")
+        ctx = wire(Context("task","run","a",STEP,"s",0,0,0,0))
+        result = reply(dict(id="a",task_id="task",context=ctx,camera_order=CAMERAS))
+        q = cfg["initial_q"]
+        row = dict(id="a",task_id="task",context=ctx,observed_q=q,
+                   state=dict(q=q,q_d=q,dq=[0.]*7),reply=result)
+        result["actions"] = [[0.]*7+[1.005] for _ in range(64)]
+        report, = replay([row],cfg)
+        self.assertFalse(report["executable"])
+        self.assertEqual(report["outside_label_range"],64)
+        self.assertEqual(report["curve_check"],"mock_pass")
+        result["actions"][0][0] = .05
+        report, = replay([row],cfg)
+        self.assertIn("velocity",report["curve_check"])
+        with self.assertRaisesRegex(ValueError,"duplicate"):
+            list(replay([row,row],cfg))
+
+    def test_grip_labels_do_not_clip(self):
+        from jetson.grip_diagnostics import grip_labels
+        cfg = config("robot")
+        values = [-1.01,-1,cfg["gripper_close_threshold"],0,
+                  cfg["gripper_open_threshold"],1,1.01]+[0]*57
+        self.assertEqual(grip_labels(values,cfg)[:7],
+                         ("below","close","close","hold","open","open","above"))
+        self.assertEqual((values[0],values[6]),(-1.01,1.01))
+        for bad in (float("nan"),float("inf"),False):
+            with self.assertRaises(ValueError):
+                grip_labels([bad]+values[1:],cfg)
+
+    def test_offline_export_identity_and_timing(self):
+        from realtime import CAMERAS
+        from jetson.analyze_a033 import analyze
+        from jetson.closed_loop import targets_from_deltas
+        cfg = config("robot")
+        q = cfg["initial_q"]
+        ctx = wire(Context("task","run","a",STEP,"s",0,0,0,0))
+        response = reply(dict(id="a",task_id="task",context=ctx,camera_order=CAMERAS))
+        response["actions"][6][7] = 1.005
+        record = dict(id="a",task_id="task",context=ctx,observed_q=q,has_history=True,
+                      replay=False,reply=response,state=dict(q=q,q_d=q,dq=[0.]*7))
+        out = []
+        analyze(record,cfg,export=out)
+        entry, = out
+        self.assertFalse(entry["executable"])
+        self.assertEqual(entry["q_abs_rad"],[v[:7] for v in targets_from_deltas(q,response["actions"])])
+        self.assertEqual(entry["grip_raw"][6],1.005)
+        self.assertEqual(entry["grip_class"][6],"above")
+        self.assertEqual(entry["arm_due_offset_ns"],[i*STEP for i in range(1,65)])
+        self.assertEqual(entry["grip_offset_ns"],[i*STEP for i in range(64)])
+        with self.assertRaisesRegex(ValueError,"inconsistent"):
+            analyze(dict(record,observed_q=[0]*7),cfg,export=out)
+        with self.assertRaisesRegex(ValueError,"inconsistent"):
+            analyze(dict(record,context=dict(ctx,request_id="foreign")),cfg,export=out)
+        self.assertEqual(len(out),1)
+
+    def test_h64_file_rejects_duplicate_and_style_change(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from jetson.analyze_a033 import main
+        from realtime import CAMERAS
+        q = config("robot")["initial_q"]
+        def sample(i, z):
+            ctx = wire(Context("task","run",i,STEP,"s",0,0,0,0))
+            response = reply(dict(id=i,task_id="task",context=ctx,camera_order=CAMERAS))
+            response["style_z"] = [z]*16
+            return json.dumps(dict(id=i,task_id="task",context=ctx,observed_q=q,
+                                   has_history=True,replay=False,reply=response,
+                                   state=dict(q=q,q_d=q,dq=[0.]*7)))
+        with TemporaryDirectory() as root:
+            src, dst = Path(root)/"trace", Path(root)/"export"
+            with patch("sys.argv",["analyze",str(src),"--export-h64",str(dst)]):
+                for i,z,error in [("a",0,"duplicate"),("b",1,"style changed")]:
+                    src.write_text(sample("a",0)+"\n"+sample(i,z))
+                    with self.assertRaisesRegex(ValueError,error):
+                        main()
+                    self.assertFalse(dst.exists())
+
     def test_native_constraints_independent_of_grip(self):
         from jetson.analyze_a033 import analyze
         cfg = config("robot")
@@ -716,3 +1193,32 @@ class A033Diagnostics(unittest.TestCase):
             self.assertTrue(check_service(net)[1].endswith(":8000/infer"))
             status["seed_probe"] = True
             self.assertTrue(check_service(net,seed_probe=True)[1].endswith(":8002/probe"))
+
+    def test_a033_export_verifies_policy_input(self):
+        import base64
+        import cv2
+        import numpy as np
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from jetson.a033_audit import digest, export
+        rgb = np.full((384,384,3), [1,2,3], np.uint8)
+        png = base64.b64encode(cv2.imencode(".png",rgb[:,:,::-1])[1]).decode()
+        group = dict.fromkeys(("front","wrist","left"),png)
+        obs = dict(id="i",task_id="t",instruction="test",images=group,image_history=[group,group],
+                   q=(0.,)*7,gripper_position_m=.04)
+        views = dict.fromkeys(("external","wrist","external_top"),digest(rgb))
+        hashes = dict(qpos=digest(np.array([0.]*7+[.04,.04])),previous=views,current=views)
+        result = reply(dict(id="i",task_id="t",context={},camera_order=[]))
+        result.update(prediction_state=dict(input_sha256=hashes),actions=[[.01]*7+[1.005]]*64)
+        with TemporaryDirectory() as root:
+            out = Path(root)/"audit"
+            export(out,obs,result)
+            self.assertEqual(len(list(out.glob("*.png"))),6)
+            physical = np.load(out/"absolute_actions.npy")
+            self.assertAlmostEqual(physical[-1,0],.64)
+            self.assertEqual(physical[-1,7],1.005)
+            with self.assertRaises(FileExistsError):
+                export(out,obs,result)
+            hashes["qpos"] = "wrong"
+            with self.assertRaisesRegex(ValueError,"differ"):
+                export(Path(root)/"invalid",obs,result)

@@ -79,11 +79,11 @@ def check_scene(plan, scene, low, high):
             bodies.append((i, center, radius))
 
 
-def check_window(plan, cfg, hardware):
+def check_window(plan, cfg, hardware, *, inherited=None):
     jerk = cfg.get("hardware_jerk_rad_s3" if hardware else "sim_jerk_rad_s3")
     if jerk is None:
         raise ValueError("queued motion requires a configured jerk limit")
-    check_stop_and_jerk(plan, float(jerk))
+    check_stop_and_jerk(plan, float(jerk), inherited=inherited)
     scene = cfg.get("collision_scene")
     if hardware and not scene:
         raise ValueError("hardware queue requires calibrated collision and stop envelopes")

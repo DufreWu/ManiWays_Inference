@@ -3,7 +3,7 @@ import json
 import traceback
 
 from common import config
-from realtime import Context, VERSION, CAMERAS, unpack
+from realtime import ABSOLUTE_H64, Context, VERSION, CAMERAS, unpack
 from .preprocessing import preprocess
 from .vla_model import create_model
 
@@ -55,6 +55,10 @@ class Handler(BaseHTTPRequestHandler):
             if probe != ("probe_pair" in obs) or (probe and (
                     context is None or not isinstance(obs["probe_pair"], list))):
                 raise ValueError("wrong seed probe mode")
+            absolute = "requested_action_semantics" in obs
+            if absolute and (not context or self.server.model.mode != "pickcube"
+                             or obs["requested_action_semantics"] != ABSOLUTE_H64):
+                raise ValueError("unsupported realtime action semantics")
             inputs = preprocess(obs)
             if context and any(im.shape != (384, 384, 3) for group in inputs[4] if group
                                for im in group.values()):
@@ -75,18 +79,22 @@ class Handler(BaseHTTPRequestHandler):
                 begin_task(obs["task_id"], probe_pair=tuple(obs["probe_pair"]))
             elif callable(begin_task):
                 begin_task(obs.get("task_id"))
-            actions = self.server.model.predict(*inputs)
-            semantics = self.server.model.action_semantics
+            if absolute:
+                actions = self.server.model.predict(*inputs, absolute_h64=True)
+                semantics = ABSOLUTE_H64
+            else:
+                actions = self.server.model.predict(*inputs)
+                semantics = self.server.model.action_semantics
             if semantics == "joint_delta_rad":
                 action_type = "joint_delta_rad"
                 units = "rad"
                 gripper = None
-            elif semantics == "joint_delta_rad_plus_gripper":
-                action_type = "joint_delta_rad_plus_gripper"
+            elif semantics in ("joint_delta_rad_plus_gripper", ABSOLUTE_H64):
+                action_type = semantics
                 units = ["rad"] * 7 + ["normalized"]
                 gripper = {
                     "output_index": 7,
-                    "command_semantics": "-1 close, +1 open",
+                    "command_semantics": "-1 close, 0 hold, +1 open",
                     "state_field": "gripper_position_m",
                 }
             else:

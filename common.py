@@ -8,7 +8,7 @@ VIEWS = ("front", "left", "wrist")
 
 
 def config(name):
-    return yaml.safe_load((ROOT / "config" / f"{name}.yaml").read_text())
+    return yaml.safe_load((ROOT / "config" / f"{name}.yaml").read_text(encoding="utf-8"))
 
 
 def joints(values):
