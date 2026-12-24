@@ -60,3 +60,11 @@ python3 -m server.inference_server --seed-probe
 python3 -m jetson.check_sync --realtime --low-latency --seed-probe --rtx 4 --trace-jsonl build/a033-grid.jsonl
 python3 -m jetson.analyze_a033 build/a033-grid.jsonl --csv build/a033-grid.csv
 ```
+
+- [x] Jetson 在开启相机前检查 RTX 服务，区分网络失败和模式不匹配。36 项 realtime 回归通过。实测 8000 返回 seed_probe=false，8002 拒绝连接，四组对照仍待 RTX 服务就绪。
+
+### A033 四组对照结果
+
+- [x] build/a033-grid.jsonl 四组各 4 次。复核输入、动作噪声摘要与任务 z 通过。排除各组首帧后，相同抽样序号配对，各 6 对。固定动作种子换 prior，J3 终点位移差绝对值中位数 1.99007 rad。固定 prior 换动作种子为 0.02533 rad。此结论限本次冻结观测和两组种子。
+- [x] 含首帧，prior 0 与 1 的夹爪越界分别为 115/512 和 326/512，全部在上界，均无闭合意图。首步最大偏移分别落在 J1 和 J7，整段最大单步偏移分别落在 J2 和 J3。两组内部加速度下界均超限。16 组全部拒绝，维持执行门槛。
+- [ ] 待 A 提供训练一致的目标投影输入后，固定种子和原始观测，比较投影前后 H64、夹爪闭合意图及可行性。此前仅作只读诊断。

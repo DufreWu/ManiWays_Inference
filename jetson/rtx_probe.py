@@ -149,26 +149,41 @@ def check_draw(reply, pair, index, inputs, noises):
         raise ValueError("action noise changed at fixed seed and draw")
 
 
-def run(stream, net, count, *, standard=False, trace=None, replay_tasks=None, seed_probe=False):
+def check_service(net, *, standard=False, seed_probe=False):
     mode = "standard-rdt-1b" if standard else "pickcube"
     port = config("model_standard_rdt")["inference"]["port"] if standard else net["port"]
     if seed_probe:
-        if standard or replay_tasks != 4 or count < 2:
-            raise ValueError("expected four frozen A033 tasks with history")
+        if standard:
+            raise ValueError("seed probe requires A033")
         port = 8002
     url = f"http://{net['server_ip']}:{port}/infer"
     http = build_opener(ProxyHandler({}))
-    status = _inference_status(http,url) or {}
+    hint = " On RTX run: python3 -m server.inference_server --seed-probe" if seed_probe else ""
+    try:
+        status = _inference_status(http, url, strict=True)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}.{hint}") from exc
+    if not isinstance(status, dict):
+        raise RuntimeError(f"invalid status response from {url[:-6]}/status")
     if status.get("seed_probe", False) is not seed_probe:
-        raise RuntimeError("wrong seed probe service")
+        raise RuntimeError(f"{url[:-6]}/status returned seed_probe={status.get('seed_probe')!r}, "
+                           f"expected {seed_probe}.{hint}")
     if seed_probe:
         url = url.rsplit("/", 1)[0] + "/probe"
     instruction = config("model")["instruction"]
     if (status.get("model_mode") != mode or status.get("instruction") != instruction
             or status.get("horizon") != 64 or status.get("action_interval_s") != .05):
         raise RuntimeError(f"check {url[:-6]}/status, expected {mode} H64 at 20 Hz and configured instruction")
+    return http, url, instruction, _inference_timeout(status, net["timeout_s"])
+
+
+def run(stream, net, count, *, standard=False, trace=None, replay_tasks=None, seed_probe=False,
+        service=None):
+    if seed_probe and (standard or replay_tasks != 4 or count < 2):
+        raise ValueError("expected four frozen A033 tasks with history")
+    http, url, instruction, timeout = service or check_service(net, standard=standard, seed_probe=seed_probe)
+    mode = "standard-rdt-1b" if standard else "pickcube"
     print(f"mode={mode} url={url} read_only=True", flush=True)
-    timeout = _inference_timeout(status,net["timeout_s"])
     factory = StandardProbe if standard else AsyncRDT
     # Only one request is outstanding. Keep its original reply, even for
     # finite gripper overshoot, and write after timing, outside the worker.

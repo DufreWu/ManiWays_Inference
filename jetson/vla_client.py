@@ -112,13 +112,15 @@ def standard_actions(reply, request_id, task_id):
     return validate_reply(reply, request_id=request_id, task_id=task_id, interval_s=.05)
 
 
-def _inference_status(http, inference_url):
+def _inference_status(http, inference_url, *, strict=False):
     """Return the server's self-description, or None for servers without /status."""
     status_url = inference_url.rsplit("/infer", 1)[0] + "/status"
     try:
-        with http.open(Request(status_url), timeout=0.5) as response:
+        with http.open(Request(status_url), timeout=3 if strict else 0.5) as response:
             return json.loads(response.read(65536))
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(f"GET {status_url} failed: {exc}") from exc
         return None
 
 

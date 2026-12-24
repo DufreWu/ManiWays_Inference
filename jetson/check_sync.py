@@ -181,6 +181,12 @@ def main():
     if status.get("mode") != "read-only" or status.get("motion_enabled") is not False:
         raise SystemExit("Start Panda2018 in --mode read-only for this probe.")
     if args.realtime:
+        if args.rtx:
+            from .rtx_probe import check_service, run
+            try:
+                service = check_service(net, standard=args.standard_rdt, seed_probe=args.seed_probe)
+            except RuntimeError as exc:
+                raise SystemExit(str(exc)) from None
         with closing(Cameras(camera_cfg, True)) as cameras:
             mapping = robot.clock_mapping()
             print(f"clock_error_ms={mapping.error_ns/1e6:.3f}", flush=True)
@@ -188,8 +194,7 @@ def main():
             with ProbeStreams(cameras, robot, mapping, camera_cfg["serial_numbers"], "probe",
                               low_latency=args.low_latency) as stream:
                 if args.rtx:
-                    from .rtx_probe import run
-                    return run(stream, net, args.rtx, standard=args.standard_rdt,
+                    return run(stream, net, args.rtx, service=service, standard=args.standard_rdt,
                                trace=args.trace_jsonl, replay_tasks=args.replay_tasks, seed_probe=args.seed_probe)
                 return probe(stream, args.samples)
     print("All view timings in ms, ordered front / left / wrist.")

@@ -697,3 +697,22 @@ class A033Diagnostics(unittest.TestCase):
         serial = [cameras.encode_frames({k:v.rgb for k,v in g.items()}) for g in groups]
         with ThreadPoolExecutor(3) as pool:
             self.assertEqual(encode_history(pool,cameras,groups),serial)
+
+    def test_seed_probe_preflight(self):
+        from unittest.mock import patch
+        from urllib.error import URLError
+        from jetson.rtx_probe import check_service
+        from common import config
+        net = dict(server_ip="example.invalid",port=8000,timeout_s=2)
+        with patch("jetson.rtx_probe.build_opener") as opener:
+            opener.return_value.open.side_effect = URLError("Connection refused")
+            with self.assertRaisesRegex(RuntimeError, "8002/status.*Connection refused.*--seed-probe"):
+                check_service(net,seed_probe=True)
+        status = dict(model_mode="pickcube",instruction=config("model")["instruction"],
+                      horizon=64,action_interval_s=.05,seed_probe=False)
+        with patch("jetson.rtx_probe._inference_status",return_value=status):
+            with self.assertRaisesRegex(RuntimeError,"seed_probe=False"):
+                check_service(net,seed_probe=True)
+            self.assertTrue(check_service(net)[1].endswith(":8000/infer"))
+            status["seed_probe"] = True
+            self.assertTrue(check_service(net,seed_probe=True)[1].endswith(":8002/probe"))
