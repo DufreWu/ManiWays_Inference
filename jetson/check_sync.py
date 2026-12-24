@@ -154,7 +154,18 @@ def main():
                         help="read-only experiment: SDK-paced capture and adaptive gripper polling")
     parser.add_argument("--rtx", type=int, metavar="N", help="time N read-only inference requests")
     parser.add_argument("--standard-rdt", action="store_true", help="probe the separate RDT-1B benchmark")
+    parser.add_argument("--trace-jsonl", help="new file for raw read-only RTX results, without images")
+    parser.add_argument("--replay-tasks", type=int, help="replay one frozen A033 input across N read-only tasks")
+    parser.add_argument("--seed-probe", action="store_true", help="frozen 2x2 A033 seed test on RTX 8002")
     args = parser.parse_args()
+    if args.seed_probe:
+        if args.replay_tasks is not None or not args.rtx or args.rtx < 2:
+            parser.error("--seed-probe requires --rtx N >= 2 and sets its own replay count")
+        args.replay_tasks = 4
+    if args.replay_tasks is not None and (not args.rtx or args.standard_rdt or args.replay_tasks < 1):
+        parser.error("--replay-tasks requires a positive count and --rtx without --standard-rdt")
+    if args.trace_jsonl and not args.rtx:
+        parser.error("--trace-jsonl requires --rtx N")
     if args.standard_rdt and not args.rtx:
         parser.error("--standard-rdt requires --realtime --rtx N")
     if args.rtx is not None and (not args.realtime or args.rtx < 1):
@@ -178,7 +189,8 @@ def main():
                               low_latency=args.low_latency) as stream:
                 if args.rtx:
                     from .rtx_probe import run
-                    return run(stream, net, args.rtx, standard=args.standard_rdt)
+                    return run(stream, net, args.rtx, standard=args.standard_rdt,
+                               trace=args.trace_jsonl, replay_tasks=args.replay_tasks, seed_probe=args.seed_probe)
                 return probe(stream, args.samples)
     print("All view timings in ms, ordered front / left / wrist.")
     instruction = config("model")["instruction"]

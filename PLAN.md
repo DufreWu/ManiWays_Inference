@@ -30,3 +30,33 @@
 [README 联调说明](README.md) 提供复现命令和 A 接口。每次模拟在 build 下生成独立 JSONL。统计工具输出各环节 P50、P95、P99、样本数和超时统计。模拟时间不用于选取实际提前量。
 
 现场待验收项包括 A 的正式模块、A033@12000 EMA FP32 与训练输入对照、Jetson 对 Panda 的时钟误差和反馈采样、非整数进度重采样命中率，以及实际夹爪、制动、断联保护和全链路分位数。停止确认缺失为 UNKNOWN。真实硬件和模型权重均未启用。保留硬件闭环关闭、现场 jerk 与场景未配置时拒绝运行的默认设置。
+
+## 2026-12-24 A033 只读诊断
+
+使用 8000 端口 PickCube 服务和只读 Panda。工作区配置为 A033@12000 EMA FP32，服务状态未提供权重哈希。未使用 A 的绿球和遮挡模块。所有结果只用于诊断，未裁剪、重定时或发出动作。
+
+- 单任务 50 次在线观测，固定 z。49 次热身后总耗时 P50/P95/P99 分别为 733.6/779.3/817.7 ms，包含编码、网络与推理，未包含 A 的拟合和检查。夹爪 3077/3200 个值越界，50 块全部被拒。独立复核七轴原始目标，50 块都不满足原生时序，所有峰值步长都位于 J3。即使仅考虑前 32 步，每条轨迹也需要超过 0.9 rad/s 的速度。实测 q 与 q_d 的最大偏差为 0.0000464 rad。
+- 固定同一份状态及图像对，5 个任务各 4 次，首帧依旧缺历史。20 块都未通过夹爪和原生轨迹检查。跨任务 J3 累计预测位移从 −0.177 到 +2.441 rad。任务重置同时影响 prior 和动作噪声，未隔离因果。下一项对照需要固定其中一个随机源，并核对 A 的训练输入。
+- 采样点上有 24/50 次实测 max(abs(dq)) 超过控制端静止检查的 0.005 rad/s，不能据此推断实际启动时的通过率。保留该检查。当前夹爪反馈 100 ms 门槛不变。
+- 新增只读数值跟踪与离线分析，34 项 realtime 测试通过。结果保存在本机 build/a033-diagnostic.*、build/a033-replay.* 和 build/a033-diagnostics.png，未保存相机图像。
+
+复现时使用新的输出文件名。前两条需要三路相机、Panda 只读服务和 RTX 8000 端口，最后一条只读取本地文件。
+
+```bash
+python3 -m jetson.check_sync --realtime --low-latency --rtx 50 --trace-jsonl build/live-new.jsonl
+python3 -m jetson.check_sync --realtime --low-latency --rtx 4 --replay-tasks 5 --trace-jsonl build/replay-new.jsonl
+python3 -m jetson.analyze_a033 build/live-new.jsonl --csv build/live-new.csv
+```
+
+### A033 只读复测与随机性隔离
+
+- [x] Jetson 只读探针并行处理三路 PNG，按 History 2 和相机顺序收集。与串行编码逐字节比对，不改裁剪、颜色、压缩参数。两轮独立实测预热后编码 P50 为 149.6 → 90.7 ms，端到端 P50 为 733.6 → 660.0 ms。两轮输入和随机种子不同。
+- [x] 本轮 build/a033-fix.jsonl 共 20 组，夹爪越界 984/1280 步，最大 1.004229。20 组均遭拒。独立检查手臂时序也全部遭拒，内部加速度必要下界中位数 15.91 rad/s²。未生成可执行替代动作。Panda 只读，执行数 0。
+- [x] 隔离的 RTX 8002 只接收 /probe 推理，固定一对历史帧，按动作噪声种子和先验种子 0、1 交叉测试。每组首帧缺历史，其余帧使用完整历史。核对策略实际输入摘要、噪声摘要、抽样序号和任务 Style z。默认 8000 无种子覆盖。
+- [ ] 远端尚未部署。RTX 在已同步的仓库运行第一条，Jetson 运行后两条。验收要求四组均完成且摘要核验通过，比较相同抽样序号下的原始夹爪范围和 J3 位移。探针未接入 A 的目标投影，不能作为抓取质量或运动许可依据。
+
+```bash
+python3 -m server.inference_server --seed-probe
+python3 -m jetson.check_sync --realtime --low-latency --seed-probe --rtx 4 --trace-jsonl build/a033-grid.jsonl
+python3 -m jetson.analyze_a033 build/a033-grid.jsonl --csv build/a033-grid.csv
+```

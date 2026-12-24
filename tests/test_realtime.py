@@ -391,7 +391,11 @@ class RTXTransport(unittest.TestCase):
 
             def reset(self, seed, **kwargs):
                 self.resets += 1
-                self.style_state = dict(z=[.2]*16,source="prior",prior_sampling=dict(seed=42))
+                self.seed = seed
+                self.prediction_state = dict(input_sha256={"qpos":"fixed"}, action_sampling=dict(
+                    last_draw=dict(seed=seed, completed=True, draw_index=0, noise_sha256=str(seed))))
+                prior = kwargs.get("prior_seed", 42)
+                self.style_state = dict(z=[.2]*16,source="prior",prior_sampling=dict(seed=prior))
 
             def predict(self,qpos,previous,current):
                 return np.column_stack((np.tile(qpos[:7],(64,1)),np.zeros(64)))
@@ -415,6 +419,30 @@ class RTXTransport(unittest.TestCase):
                        images=frame,image_history=[frame if i else None,frame],camera_order=CAMERAS)
             self.assertEqual(client.predict_async(obs,c).result(3).seed,42)
         self.assertEqual(policy.resets,1)
+        server.seed_probe = True
+        http = build_opener(ProxyHandler({}))
+        with self.assertRaisesRegex(RuntimeError, "404"):
+            infer(http,url,{},2)
+        from jetson.rtx_probe import check_draw
+        inputs, noises = {}, {}
+        for action in (0,1):
+            for prior in (0,1):
+                def predict(payload):
+                    answer = infer(http,url.replace("/infer","/probe"),
+                                   dict(payload,probe_pair=[action,prior]),2)
+                    check_draw(answer,[action,prior],0,inputs,noises)
+                    with self.assertRaisesRegex(ValueError,"action noise"):
+                        check_draw(answer,[action,prior],0,inputs,{(action,0):"different"})
+                    return answer
+                replay = AsyncRDT(predict)
+                self.addCleanup(replay.close)
+                ctx = replace(c,task_id=f"probe{action}{prior}")
+                first = dict(obs,image_history=[None,frame])
+                self.assertEqual(replay.predict_async(first,ctx).result(3).seed,prior)
+                self.assertEqual(policy.seed,action)
+                with self.assertRaisesRegex(ValueError,"changed within task"):
+                    model.begin_task(ctx.task_id,probe_pair=(1-action,prior))
+        self.assertEqual(policy.resets,5)
 
 
 class ReadOnlyProbe(unittest.TestCase):
@@ -615,3 +643,57 @@ class StandardProbeTests(unittest.TestCase):
         result["actions"][63].pop()
         with self.assertRaises(ValueError):
             standard_actions(result,"a","t")
+
+
+class A033Diagnostics(unittest.TestCase):
+    def test_native_constraints_independent_of_grip(self):
+        from jetson.analyze_a033 import analyze
+        cfg = config("robot")
+        q = cfg["initial_q"]
+        response = reply(dict(id="a", task_id="t", context={}, camera_order=[]))
+        response["actions"] = [[0.]*7 + [1.01] for _ in range(64)]
+        record = dict(id="a", task_id="t", observed_q=q, has_history=False, reply=response,
+                      state=dict(q_d=q,dq=[0.]*7))
+        result = analyze(record,cfg)
+        self.assertEqual(result["native_rejection"],"")
+        self.assertEqual(result["grip_invalid"],64)
+        response["actions"][30][2] = .06
+        result = analyze(record,cfg)
+        self.assertEqual((result["peak_joint"],result["peak_step"]),(3,31))
+        self.assertAlmostEqual(result["min_speed"],1.2)
+        self.assertAlmostEqual(result["min_interior_accel"],24)
+        self.assertIn("infeasible",result["native_rejection"])
+        self.assertEqual(response["actions"][30][7],1.01)
+
+    def test_fixed_replay_original_time_and_history(self):
+        from types import SimpleNamespace
+        from threading import Event
+        from jetson.rdt_async import AsyncRDT
+        from jetson.rtx_probe import benchmark
+        from realtime import CAMERAS
+        state = SimpleNamespace(state_id="1",q=[0]*7,q_d=[0]*7,dq=[0]*7,q_command=[0]*7,
+            arm=None,grip=None,gripper_position_m=.04,is_grasped=False)
+        pair = [dict.fromkeys(CAMERAS,SimpleNamespace(frame_id=i,stamp=None,rgb=str(i)))
+                for i in (1,2)]
+        stream = SimpleNamespace(stop=Event(),now=lambda:10**9,
+                                 cameras=SimpleNamespace(encode_frames=lambda group:group))
+        model = AsyncRDT(reply)
+        self.addCleanup(model.close)
+        records = []
+        benchmark(stream,model,"test",2,records.append,frozen=(100,state,pair,0))
+        self.assertEqual([len(r["frames"]) for r in records],[1,2])
+        self.assertTrue(all(r["context"].t_obs==100 and r["replay"] for r in records))
+
+    def test_parallel_png_matches_serial(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        import numpy as np
+        from jetson.camera_capture import Cameras
+        from jetson.rtx_probe import encode_history
+        from realtime import CAMERAS
+        cameras = Cameras({"pickcube_lossless":True},False)
+        groups = [{k: SimpleNamespace(rgb=np.full((720,1280,3),[i,j,225],np.uint8))
+                   for j,k in enumerate(CAMERAS)} for i in (0,1)]
+        serial = [cameras.encode_frames({k:v.rgb for k,v in g.items()}) for g in groups]
+        with ThreadPoolExecutor(3) as pool:
+            self.assertEqual(encode_history(pool,cameras,groups),serial)

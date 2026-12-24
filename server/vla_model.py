@@ -556,25 +556,34 @@ class PickCubeModel:
             previous = target
         return np.column_stack((deltas, values[:, 7])).tolist()
 
-    def _reset_task(self, identity):
+    def _reset_task(self, identity, probe_pair=None):
         options = {}
         if self.style_z is not None:
             options["style_z"] = self.style_z
         elif self.prior_seed is not None:
             options["prior_seed"] = int(self.prior_seed)
-        self.policy.reset(self.next_seed, **options)
+        action_seed = self.next_seed
+        if probe_pair is not None:
+            if options or not isinstance(probe_pair, tuple) or len(probe_pair) != 2 or any(
+                    type(i) is not int or i not in (0, 1) for i in probe_pair):
+                raise ValueError("seed probe requires autonomous prior and binary seed pair")
+            action_seed, options["prior_seed"] = probe_pair
+        self.policy.reset(action_seed, **options)
+        self.probe_pair = probe_pair
         self.next_seed += 1
         self.current_task_id = identity
         self.task_initialized = True
         self.task_style_z = None
 
-    def begin_task(self, task_id):
+    def begin_task(self, task_id, *, probe_pair=None):
         """Initialize the policy, and with it style z, once per task."""
         if not isinstance(task_id, str) or not task_id:
             raise ModelInferenceError("PickCube requests require a task_id")
         with self.lock:
             if not self.task_initialized or task_id != self.current_task_id:
-                self._reset_task(task_id)
+                self._reset_task(task_id, probe_pair)
+            elif self.probe_pair != probe_pair:
+                raise ValueError("seed pair changed within task")
 
     def _check_style(self):
         z = (getattr(self.policy, "style_state", None) or {}).get("z")
