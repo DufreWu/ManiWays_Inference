@@ -15,7 +15,67 @@ from .closed_loop import (
 )
 from .maniways_h64_adapter import native_h64_actions
 from .observation_manager import observe, require_live_cameras
-from .robot_client import RobotClient
+from .robot_client import RobotClient, RobotClientError
+
+
+def _preview_chunk(client, actions, interval, state, cfg, observed_q):
+    """Keep the server verdict authoritative, even for an offline comparison."""
+    try:
+        return client.validate_chunk(actions, interval, state["q"], state["state_id"])
+    except RobotClientError as exc:
+        if "timing is dynamically infeasible" not in str(exc):
+            raise
+        print(f"Native timing rejected: {exc}", flush=True)
+
+    from robot.trajectory_planner import absolute_targets, plan_chunk, validate_trajectory
+
+    prefix = "hardware" if state["mode"] in ("read-only", "hardware") else "sim"
+    limits = dict(low=cfg[prefix + "_min"], high=cfg[prefix + "_max"],
+                  velocity_limit_rad_s=float(cfg["max_velocity_rad_s"]),
+                  acceleration_limit_rad_s2=float(cfg["max_acceleration_rad_s2"]))
+    targets = absolute_targets(state["q"], [row[:7] for row in actions])
+    # Match the server: deltas reference measured q, interpolation starts at q_d.
+    print("First step (rad)   obs_q    fresh_q        q_d  model_delta  plan_target  target-q_d",
+          flush=True)
+    for j, target in enumerate(targets[0]):
+        desired = state["q_d"][j]
+        print(f"J{j+1}            {observed_q[j]:+.6f}  {state['q'][j]:+.6f}  "
+              f"{desired:+.6f}    {actions[0][j]:+.6f}    {target:+.6f}   "
+              f"{target-desired:+.6f}", flush=True)
+    try:
+        plan_chunk(state["q_d"], targets, interval_s=interval, preserve_timing=True, **limits)
+    except ValueError as exc:
+        print(f"Jetson local check: {exc}", flush=True)
+    else:
+        raise SystemExit("Local timing check differs from server. Check both robot.yaml files.")
+    try:
+        preview = plan_chunk(state["q_d"], targets, interval_s=interval, **limits)
+        if preview.duration_s > float(cfg["model_chunk_max_duration_s"]):
+            raise ValueError(f"duration {preview.duration_s:.3f}s exceeds local chunk limit")
+        validate_trajectory(preview, **limits)
+    except ValueError as exc:
+        raise SystemExit(f"Offline preview failed: {exc}") from None
+    raise SystemExit(
+        f"Offline preview only (Jetson limits): {interval * len(actions):.3f}s -> "
+        f"{preview.duration_s:.3f}s, {preview.segment_duration_s[0]:.6f}s/step. "
+        "Original trajectory rejected. No retimed commands sent."
+    )
+
+
+def _pickcube_preview_actions(actions):
+    """Bound small gripper overshoots only for non-executing dry-run previews."""
+    if any(not isinstance(row, list) or len(row) != 8 for row in actions):
+        raise ValueError("expected eight values per PickCube action")
+    raw = [row[7] for row in actions]
+    # Leave invalid chunks intact for RobotClient's step-specific rejection.
+    if any(type(g) not in (int, float) or not -1.01 <= g <= 1.01 for g in raw):
+        return actions
+    count = sum(abs(g) > 1 for g in raw)
+    if not count:
+        return actions
+    print(f"PickCube dry-run only: clipped {count}/{len(raw)} gripper values "
+          f"to [-1, 1]; raw range=[{min(raw)}, {max(raw)}]", flush=True)
+    return [row[:7] + [max(-1.0, min(1.0, row[7]))] for row in actions]
 
 
 def infer(http, url, observation, timeout_s):
@@ -389,9 +449,10 @@ def main():
                 actions = reply.get("actions")
                 if reply.get("id") != obs["id"] or not isinstance(actions, list) or not actions:
                     raise ValueError("invalid trajectory response")
-                plan = robot_client.validate_chunk(
-                    actions, reply["action_interval_s"], fresh_state["q"], fresh_state["state_id"],
-                )
+                if reply.get("model_mode") == "pickcube":
+                    actions = _pickcube_preview_actions(actions)
+                plan = _preview_chunk(robot_client, actions, reply["action_interval_s"],
+                                      fresh_state, robot, obs["q"])
                 print(status["mode"], obs["id"], "chunk_steps", len(actions),
                       "planned_duration_s", plan["duration_s"], "executed", False,
                       flush=True)

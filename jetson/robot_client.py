@@ -2,6 +2,7 @@
 
 import json
 import http.client
+import math
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -76,6 +77,21 @@ class RobotClient:
             "expected_q": list(expected_q),
             "state_id": state_id,
         }
+        # Report the raw prediction before JSON encoding or remote validation
+        # loses the location of an invalid command. Never modify the trajectory.
+        commands = [(i, row[7]) for i, row in enumerate(payload["actions"], 1)
+                    if len(row) == 8]
+        finite = [v for _, v in commands if type(v) in (int, float) and math.isfinite(v)]
+        invalid = [(i, v) for i, v in commands
+                   if type(v) not in (int, float) or not -1 <= v <= 1]
+        if invalid:
+            step, value = invalid[0]
+            bounds = f"[{min(finite)}, {max(finite)}]" if finite else "none"
+            raise RobotClientError(
+                f"Invalid gripper prediction at step {step}/{len(payload['actions'])}: "
+                f"{value!r} (expected finite value in [-1, 1]); "
+                f"invalid steps={len(invalid)}, finite range={bounds}"
+            )
         return self._chunk_request("POST", "/trajectory/validate", payload)
 
     def execute_chunk(self, actions, action_interval_s, expected_q, state_id, command_id):

@@ -122,8 +122,6 @@ def plan_chunk(
             f"range=[{lower[joint_index]:.6f}, {upper[joint_index]:.6f}]"
         )
 
-    previous = np.vstack((origin, goals[:-1]))
-    deltas = np.abs(goals - previous)
     durations = np.full(len(goals), float(interval_s), dtype=np.float64)
     knots = np.vstack((origin, goals))
     velocities = np.zeros_like(knots)
@@ -143,20 +141,54 @@ def plan_chunk(
     )
     max_velocity = 0.0
     max_acceleration = 0.0
+    velocity_at = acceleration_at = (0.0, 0)
+    later_speed = later_accel = 0.0
+    later_speed_at = later_accel_at = (interval_s, 0)
     sample_count = max(1, int(math.ceil(candidate.duration_s / 0.001)))
     for index in range(sample_count + 1):
-        _, velocity, acceleration = candidate.sample(min(index * 0.001, candidate.duration_s))
-        max_velocity = max(max_velocity, float(np.max(np.abs(velocity))))
-        max_acceleration = max(max_acceleration, float(np.max(np.abs(acceleration))))
+        t = min(index * 0.001, candidate.duration_s)
+        _, velocity, acceleration = candidate.sample(t)
+        speed = float(np.max(np.abs(velocity)))
+        accel = float(np.max(np.abs(acceleration)))
+        if speed > max_velocity:
+            max_velocity = speed
+            velocity_at = t, int(np.argmax(np.abs(velocity)))
+        if accel > max_acceleration:
+            max_acceleration = accel
+            acceleration_at = t, int(np.argmax(np.abs(acceleration)))
+        # Inspect the original curve without introducing a new stop at knot 1.
+        if preserve_timing and t >= interval_s:
+            if speed > later_speed:
+                later_speed = speed
+                later_speed_at = t, int(np.argmax(np.abs(velocity)))
+            if accel > later_accel:
+                later_accel = accel
+                later_accel_at = t, int(np.argmax(np.abs(acceleration)))
     time_scale = max(
         1.0,
         max_velocity / (0.98 * velocity_limit_rad_s),
         math.sqrt(max_acceleration / (0.98 * acceleration_limit_rad_s2)),
     )
     if time_scale > 1.0 and preserve_timing:
+        def location(peak):
+            t, joint = peak
+            step = int(np.searchsorted(starts, t, side="right"))
+            return f"step={step} J{joint + 1} t={t:.3f}s"
+
+        later = ""
+        if len(goals) > 1:
+            later = (
+                f". Steps 2-{len(goals)} on original curve: "
+                f"velocity={later_speed:.6f} rad/s ({location(later_speed_at)}), "
+                f"acceleration={later_accel:.6f} rad/s^2 ({location(later_accel_at)})"
+            )
         raise ValueError(
             "model action timing is dynamically infeasible at the configured "
-            f"{interval_s:.6f} s interval; time scaling is disabled for model execution"
+            f"{interval_s:.6f} s interval; time scaling is disabled for model execution. "
+            f"Sampled peak / planning threshold: velocity={max_velocity:.6f} / "
+            f"{0.98 * velocity_limit_rad_s:.6f} rad/s ({location(velocity_at)}), "
+            f"acceleration={max_acceleration:.6f} / "
+            f"{0.98 * acceleration_limit_rad_s2:.6f} rad/s^2 ({location(acceleration_at)}){later}"
         )
     if time_scale > 1.0:
         durations = durations * time_scale

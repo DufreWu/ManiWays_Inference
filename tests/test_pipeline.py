@@ -39,6 +39,63 @@ from server.vla_model import (
 
 
 class Pipeline(unittest.TestCase):
+    def test_native_timing_rejection_only_previews_locally(self):
+        cfg = config("robot")
+        state = dict(q=list(cfg["initial_q"]), q_d=list(cfg["initial_q"]), mode="read-only", state_id="2")
+        state["q"][2] = 0.0002
+        state["q_d"][2] = -0.0001
+        client = RobotClient("localhost", 9000)
+        actions = [[0, 0, 0.003, 0, 0, 0, 0, 1]] + [[0] * 8] * 63
+        error = RobotClientError("model action timing is dynamically infeasible")
+        with patch.object(client, "_request", side_effect=error) as send, \
+                patch("builtins.print") as log:
+            with self.assertRaisesRegex(SystemExit, "Offline preview only.*3.200s"):
+                vla_client._preview_chunk(client, actions, 0.05, state, cfg, cfg["initial_q"])
+            send.assert_called_once()
+            self.assertEqual(send.call_args[0][1], "/trajectory/validate")
+            self.assertEqual(send.call_args[0][2]["actions"], actions)
+            self.assertRegex(log.call_args[0][0], r"acceleration=.*step=1 J3")
+            self.assertRegex(log.call_args[0][0], r"Steps 2-64 .*acceleration=.*step=2 J3")
+            j3 = next(call[0][0] for call in log.call_args_list if call[0][0].startswith("J3 "))
+            self.assertEqual(j3.split()[1:], ["+0.000000", "+0.000200", "-0.000100",
+                                             "+0.003000", "+0.003200", "+0.003300"])
+            send.side_effect = RobotClientError("snapshot is stale")
+            with self.assertRaisesRegex(RobotClientError, "snapshot is stale"):
+                vla_client._preview_chunk(client, actions, 0.05, state, cfg, cfg["initial_q"])
+
+    def test_pickcube_dry_run_gripper_preview(self):
+        arm = [0.001 * i for i in range(7)]
+        raw = [0.9994301199913025] + [1.0001757144927979] * 62 + [1.008597493171692]
+        actions = [arm + [g] for g in raw]
+        with patch("builtins.print") as log:
+            preview = vla_client._pickcube_preview_actions(actions)
+        self.assertIn("63/64", log.call_args[0][0])
+        self.assertEqual(preview, [actions[0]] + [arm + [1.0]] * 63)
+        self.assertEqual([row[7] for row in actions], raw)
+        self.assertEqual(vla_client._pickcube_preview_actions([arm + [-1.01]]),
+                         [arm + [-1.0]])
+        client = RobotClient("localhost", 9000)
+        with patch.object(client, "_chunk_request") as send:
+            for bad in (1.011, -1.011, float("nan"), float("inf"), True, "1"):
+                with self.assertRaises(RobotClientError):
+                    client.validate_chunk(vla_client._pickcube_preview_actions([arm + [bad]]),
+                                          0.05, [0.0] * 7, "1")
+            send.assert_not_called()
+
+    def test_gripper_prediction_diagnostics(self):
+        client = RobotClient("localhost", 9000)
+        actions = [[0.0] * 7 + [1.0], [0.0] * 7 + [-1.0]]
+        with patch.object(client, "_chunk_request") as send:
+            client.validate_chunk(actions, 0.05, [0.0] * 7, "1")
+            self.assertEqual(send.call_args[0][2]["actions"], actions)
+            send.reset_mock()
+            for value in (1.001, -1.02, float("nan"), float("inf"), "1", True):
+                actions[1][7] = value
+                with self.assertRaisesRegex(RobotClientError, "step 2/2") as error:
+                    client.validate_chunk(actions, 0.05, [0.0] * 7, "1")
+                self.assertIn(repr(value), str(error.exception))
+            send.assert_not_called()
+
     @staticmethod
     def encoded_images():
         image = np.full((4, 4, 3), (10, 20, 30), dtype=np.uint8)
