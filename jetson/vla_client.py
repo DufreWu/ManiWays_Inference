@@ -1,6 +1,7 @@
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, ExitStack
 import json
+import math
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, ProxyHandler
 import uuid
@@ -9,6 +10,8 @@ from common import config, ROOT
 import yaml
 
 from .action_buffer import ActionBuffer
+from .buffers import ObservationProcessor
+from .task_monitor import TaskMonitor
 from .camera_capture import Cameras
 from .closed_loop import (
     HardwareClosedLoopRunner, Prediction, SimulatorConsumer, targets_from_deltas, validate_reply,
@@ -116,7 +119,8 @@ class TaskSession:
     """One task: a fixed task id and instruction, and one style z throughout."""
 
     def __init__(self, cameras, robot_client, instruction, infer_fn, *, camera_cfg, robot_cfg,
-                 require_live):
+                 require_live, processor=None):
+        self.processor = processor
         self.cameras = cameras
         self.robot_client = robot_client
         self.instruction = instruction
@@ -126,6 +130,7 @@ class TaskSession:
         self.require_live = require_live
         self.task_id = uuid.uuid4().hex
         self.style = None
+        self.model_mode = None
         self.observed = False
 
     def request(self):
@@ -136,15 +141,31 @@ class TaskSession:
             # Free-running cameras can be off by up to one frame period.
             "tolerance_s": 1.0 / float(self.camera_cfg["fps"]),
         }
-        started, obs, progress = observe(
-            self.cameras, self.robot_client, self.instruction, **timing)
+        if self.processor is None:
+            started, obs, progress = observe(
+                self.cameras, self.robot_client, self.instruction, **timing)
+        else:
+            started, obs, progress = self.processor.observe(self.instruction, self.observed)
         if self.require_live:
             require_live_cameras(
                 obs["camera_metadata"], self.camera_cfg, float(self.robot_cfg["max_age_s"]))
         self.observed = True
         obs["task_id"] = self.task_id
         reply = self.infer_fn(obs)
+        mode = reply.get("model_mode")
+        if self.model_mode is not None and self.model_mode != mode:
+            raise ValueError("model mode changed within task")
+        self.model_mode = mode
         style = reply.get("style_z")
+        if mode == "pickcube":
+            if reply.get("id") != obs["id"] or reply.get("task_id") != self.task_id:
+                raise ValueError("PickCube request or task mismatch")
+            native_h64_actions(reply)
+            if not isinstance(style, list) or not style or not all(
+                    type(z) in (float, int) and math.isfinite(z) for z in style):
+                raise ValueError("missing or invalid PickCube style z")
+        elif self.require_live and self.processor is not None:
+            raise ValueError("physical closed loop requires PickCube")
         if self.style is not None and style != self.style:
             raise ValueError("inference server changed the style z within one task")
         self.style = style
@@ -172,6 +193,8 @@ def run_closed_loop(args, status, robot, robot_client, new_task, window_steps):
     effective_steps = window_steps or int(robot["closed_loop_execution_window_steps"])
     tolerance = float(robot["expected_state_tolerance_rad"])
     if args.hardware_closed_loop:
+        if not status.get("closed_loop_ready"):
+            raise RuntimeError("Panda2018 hardware closed-loop gates or safety configuration missing")
         # Preview only: its scene is outdated by the time the operator answers.
         preview = new_task().predict()
         print("VLA closed-loop preview", preview.request_id, "target_q",
@@ -193,7 +216,14 @@ def run_closed_loop(args, status, robot, robot_client, new_task, window_steps):
 
     def append_window(window, start):
         queued = robot_client.queue_chunk(
-            window.actions, window.interval_s, start, window_id=window.request_id)
+            window.actions, window.interval_s, start, window_id=window.request_id, task_id=task.task_id)
+        if (queued.get("window_id") != window.request_id or queued.get("queued") is not True
+                or queued.get("segments") != len(window.actions)
+                or queued.get("accepted_windows") != len(runner.window_ids)+1
+                or "targets_q" not in queued):
+            raise RuntimeError("incomplete or mismatched controller receipt")
+        monitor.update("running", windows=queued["accepted_windows"], style_z=task.style,
+                       fit_error_rad=queued["fit_error_rad"])
         print("VLA closed-loop queued", window.request_id, "steps", len(window.actions),
               "depth", queued["depth"], "duration_s", queued["duration_s"],
               "target_q", queued["target_q"], flush=True)
@@ -201,22 +231,22 @@ def run_closed_loop(args, status, robot, robot_client, new_task, window_steps):
 
     consumer = (nullcontext() if args.hardware_closed_loop else
                 SimulatorConsumer(robot_client.next_queued_segment, robot_client.closed_loop_status))
-    with consumer:
+    with TaskMonitor(task.task_id) as monitor, consumer:
         runner = HardwareClosedLoopRunner(
             task.predict, append_window,
-            robot_client.closed_loop_status if args.hardware_closed_loop else consumer.status,
+            (lambda: robot_client.heartbeat(task.task_id)) if args.hardware_closed_loop else consumer.status,
             effective_steps, args.steps,
             interval_s=float(robot["model_action_interval_s"]),
             prefetch_steps=int(robot["closed_loop_prefetch_steps"]),
+            stop_loop=robot_client.stop_loop, health_check=task.processor.check,
             max_observation_age_s=float(robot["closed_loop_max_observation_age_s"]),
         )
         completed = runner.run()
-    final_state = robot_client.state()
-    if any(abs(float(a) - float(b)) > tolerance
-           for a, b in zip(final_state["q"], runner.endpoint)):
-        raise ValueError("measured final position differs from the closed-loop endpoint")
+        final_state = robot_client.state()
+        monitor.finish(final_state, runner.endpoint, tolerance)
     print(status["mode"], "task", task.task_id, "closed_loop_windows", completed,
           "window_steps", effective_steps, "final_q", final_state["q"], "executed", True,
+          "task_success", monitor.record["success"],
           flush=True)
 
 
@@ -259,6 +289,8 @@ def main():
     if args.vla_chunk and args.steps != 1:
         if not args.closed_loop:
             parser.error("--vla-chunk requires --steps 1")
+    if args.closed_loop and args.dry_run:
+        parser.error("--closed-loop submits windows; use --dry-run without --closed-loop")
     if args.closed_loop and not args.vla_chunk:
         parser.error("--closed-loop requires --vla-chunk")
     if args.hardware_closed_loop and not (args.closed_loop and args.vla_chunk
@@ -305,14 +337,26 @@ def main():
 
     print("VLA client: opening cameras", flush=True)
     camera_cfg = config("camera")
-    with closing(Cameras(camera_cfg, args.cameras)) as cameras:
+    if args.closed_loop:
+        inference_timeout = min(inference_timeout, float(robot["closed_loop_max_observation_age_s"]))
+    if args.cameras and (inference_status or {}).get("model_mode") == "pickcube":
+        camera_cfg = dict(camera_cfg, pickcube_lossless=True)
+    if args.hardware_closed_loop and not camera_cfg.get("pickcube_lossless"):
+        parser.error("physical closed loop requires a verified PickCube server")
+    with closing(Cameras(camera_cfg, args.cameras)) as cameras, ExitStack() as stack:
         print("VLA client: cameras ready", flush=True)
+
+        processor = None
+        if args.closed_loop or (args.dry_run and camera_cfg.get("pickcube_lossless")):
+            processor = stack.enter_context(ObservationProcessor(
+                cameras, robot_client, camera_cfg, robot,
+                physical_motion or (args.cameras and status["mode"] == "read-only")))
 
         def new_task():
             return TaskSession(
                 cameras, robot_client, args.instruction,
                 lambda obs: infer(http, inference_url, obs, inference_timeout),
-                camera_cfg=camera_cfg, robot_cfg=robot, require_live=physical_motion,
+                camera_cfg=camera_cfg, robot_cfg=robot, require_live=physical_motion, processor=processor,
             )
 
         if args.closed_loop:

@@ -17,14 +17,14 @@ class RobotClient:
         self.timeout_s = float(timeout_s)
         self.http = build_opener(ProxyHandler({}))
 
-    def _request(self, method, path, payload=None):
+    def _request(self, method, path, payload=None, *, timeout=None):
         data = None if payload is None else json.dumps(payload, allow_nan=False).encode()
         request = Request(
             self.base_url + path, data=data, method=method,
             headers={"Content-Type": "application/json"} if data else {},
         )
         try:
-            with self.http.open(request, timeout=self.timeout_s) as response:
+            with self.http.open(request, timeout=self.timeout_s if timeout is None else timeout) as response:
                 return json.loads(response.read(65536))
         except HTTPError as exc:
             detail = exc.read(65536).decode(errors="replace")
@@ -35,14 +35,10 @@ class RobotClient:
             raise RobotClientError(f"robot server {path} connection lost: {exc}") from exc
 
     def _chunk_request(self, method, path, payload):
-        original_timeout = self.timeout_s
-        try:
-            from common import config
-            model_chunk_timeout = float(config("robot").get("model_chunk_max_duration_s", 120.0)) + 15.0
-            self.timeout_s = max(original_timeout, model_chunk_timeout)
-            return self._request(method, path, payload)
-        finally:
-            self.timeout_s = original_timeout
+        from common import config
+        model_timeout = float(config("robot").get("model_chunk_max_duration_s", 120.0)) + 15.0
+        # The state polling thread shares this client. Never change its deadline.
+        return self._request(method, path, payload, timeout=max(self.timeout_s, model_timeout))
 
     def state(self):
         result = self._request("GET", "/state")
@@ -104,12 +100,14 @@ class RobotClient:
         }
         return self._chunk_request("POST", "/trajectory/action", payload)
 
-    def queue_chunk(self, actions, action_interval_s, expected_q, window_id=None):
+    def queue_chunk(self, actions, action_interval_s, expected_q, window_id=None, task_id=None):
         payload = {
             "actions": [list(action) for action in actions],
             "action_interval_s": float(action_interval_s),
             "expected_q": list(expected_q),
         }
+        if task_id is not None:
+            payload["task_id"] = task_id
         if window_id is not None:
             payload["window_id"] = str(window_id)
         return self._request("POST", "/trajectory/queue", payload)
@@ -119,3 +117,9 @@ class RobotClient:
 
     def closed_loop_status(self):
         return self._request("GET", "/trajectory/closed-loop-status")
+
+    def stop_loop(self):
+        return self._request("POST", "/trajectory/stop", {})
+
+    def heartbeat(self, task_id):
+        return self._request("POST", "/trajectory/heartbeat", {"task_id": task_id})

@@ -61,3 +61,37 @@ class ActionBuffer:
             self.queue.clear()
             raise TimeoutError("observation expired")
         return self.queue.popleft()
+
+
+class CommittedActions:
+    """Only controller-acknowledged windows are eligible for progress tracking."""
+
+    def __init__(self):
+        self.pending = deque()
+        self.accepted = 0
+        self.executed = self.remaining_s = 0.0
+        self.completed = 0
+
+    def commit(self, window, receipt):
+        if (not receipt.get("queued", True) or receipt.get("window_id", window.request_id) != window.request_id
+                or receipt.get("segments", len(window.actions)) != len(window.actions)):
+            raise RuntimeError("invalid window receipt")
+        joints(receipt["target_q"])
+        # Keep the controller's actual fitted targets, not only model proposals.
+        targets = receipt.get("targets_q")
+        if targets is not None:
+            if len(targets) != len(window.actions) or joints(targets[-1]) != receipt["target_q"]:
+                raise RuntimeError("invalid committed targets")
+            targets = [joints(q) for q in targets]
+        self.accepted += len(window.actions)
+        self.pending.append((self.accepted, window, targets, receipt.get("gripper_events")))
+
+    def update(self, status):
+        progress, remaining = status["executed_steps"], status["remaining_s"]
+        if (not self.executed <= progress <= self.accepted or status["accepted_steps"] != self.accepted
+                or not math.isfinite(remaining) or remaining < 0):
+            raise RuntimeError("inconsistent controller progress")
+        self.executed, self.remaining_s = progress, remaining
+        while self.pending and self.pending[0][0] <= progress + 1e-9:
+            self.pending.popleft()
+            self.completed += 1

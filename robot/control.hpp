@@ -14,6 +14,7 @@ struct TrajectorySegment {
     Q end_acceleration;
     Q target;
     double duration;
+    int gripper_event = 0;
 };
 Q interpolate(Q start, const Q& step, double fraction);
 Q interpolate(const Q& start, const TrajectorySegment& segment, double fraction);

@@ -1,8 +1,7 @@
 """Offline-safe time scaling and 1 kHz sampling for a 7-DOF action chunk.
 
-The planner deliberately stops at every supplied 20 Hz target. This conservative
-first integration keeps velocity and acceleration constraints explicit; it does
-not yet replace the robot server's one-action HTTP execution path.
+Interior knots share velocity and acceleration. Each window starts and ends
+at rest, so a missing successor leaves a stationary endpoint.
 """
 
 from __future__ import annotations
@@ -88,7 +87,7 @@ def plan_chunk(
     high: Sequence[float],
     preserve_timing: bool = False,
 ) -> PlannedTrajectory:
-    """Time-scale a target chunk with conservative zero-velocity knots.
+    """Construct a quintic curve through the supplied targets.
 
     Every target remains unchanged. Segment duration is extended only when the
     minimum-jerk velocity or acceleration peak would exceed a configured limit.
@@ -139,31 +138,14 @@ def plan_chunk(
         origin, goals.copy(), durations, starts, float(durations.sum()),
         velocities, accelerations,
     )
-    max_velocity = 0.0
-    max_acceleration = 0.0
-    velocity_at = acceleration_at = (0.0, 0)
-    later_speed = later_accel = 0.0
-    later_speed_at = later_accel_at = (interval_s, 0)
-    sample_count = max(1, int(math.ceil(candidate.duration_s / 0.001)))
-    for index in range(sample_count + 1):
-        t = min(index * 0.001, candidate.duration_s)
-        _, velocity, acceleration = candidate.sample(t)
-        speed = float(np.max(np.abs(velocity)))
-        accel = float(np.max(np.abs(acceleration)))
-        if speed > max_velocity:
-            max_velocity = speed
-            velocity_at = t, int(np.argmax(np.abs(velocity)))
-        if accel > max_acceleration:
-            max_acceleration = accel
-            acceleration_at = t, int(np.argmax(np.abs(acceleration)))
-        # Inspect the original curve without introducing a new stop at knot 1.
-        if preserve_timing and t >= interval_s:
-            if speed > later_speed:
-                later_speed = speed
-                later_speed_at = t, int(np.argmax(np.abs(velocity)))
-            if accel > later_accel:
-                later_accel = accel
-                later_accel_at = t, int(np.argmax(np.abs(acceleration)))
+    times, _, speed, accel = sample_curve(candidate)
+    def peak(values, offset=0):
+        i, j = np.unravel_index(values[offset:].argmax(), values[offset:].shape)
+        i += offset
+        return float(values[i, j]), (times[i], j)
+
+    max_velocity, velocity_at = peak(speed)
+    max_acceleration, acceleration_at = peak(accel)
     time_scale = max(
         1.0,
         max_velocity / (0.98 * velocity_limit_rad_s),
@@ -177,6 +159,9 @@ def plan_chunk(
 
         later = ""
         if len(goals) > 1:
+            offset = int(np.searchsorted(times, interval_s))
+            later_speed, later_speed_at = peak(speed, offset)
+            later_accel, later_accel_at = peak(accel, offset)
             later = (
                 f". Steps 2-{len(goals)} on original curve: "
                 f"velocity={later_speed:.6f} rad/s ({location(later_speed_at)}), "
@@ -199,6 +184,36 @@ def plan_chunk(
         origin, goals.copy(), durations, starts, float(durations.sum()),
         velocities, accelerations,
     )
+
+
+def sample_curve(plan, period_s=0.001):
+    """Vectorized equivalent of sample() on the controller grid, including the end."""
+    if not math.isfinite(period_s) or period_s <= 0:
+        raise ValueError("invalid sampling period")
+    count = int(math.ceil(plan.duration_s / period_s))
+    if count > 120001:
+        raise ValueError("trajectory exceeds sampling budget")
+    times = np.minimum(np.arange(count + 1) * period_s, plan.duration_s)
+    i = np.searchsorted(plan.start_time_s, times, side="right") - 1
+    dt = plan.segment_duration_s[i, None]
+    u = np.clip((times - plan.start_time_s[i])[:, None] / dt, 0, 1)
+    start = np.vstack((plan.start, plan.targets))[i]
+    delta = plan.targets[i] - start
+    v = plan.knot_velocity
+    a = plan.knot_acceleration
+    if v is None:
+        v = a = np.zeros((len(plan.targets)+1, 7))
+    v0, v1 = v[i]*dt, v[i+1]*dt
+    a0, a1 = a[i]*dt**2, a[i+1]*dt**2
+    c3 = 10*delta - 6*v0 - 4*v1 - 1.5*a0 + .5*a1
+    c4 = -15*delta + 8*v0 + 7*v1 + 1.5*a0 - a1
+    c5 = 6*delta - 3*v0 - 3*v1 - .5*a0 + .5*a1
+    q = start + u*(v0 + u*(.5*a0 + u*(c3 + u*(c4 + u*c5))))
+    dq = (v0 + u*(a0 + u*(3*c3 + u*(4*c4 + u*5*c5)))) / dt
+    ddq = (a0 + u*(6*c3 + u*(12*c4 + u*20*c5))) / dt**2
+    if not all(np.isfinite(x).all() for x in (q, dq, ddq)):
+        raise ValueError("nonfinite trajectory sample")
+    return times, q, abs(dq), abs(ddq)
 
 
 def position_extrema(trajectory: PlannedTrajectory) -> tuple[np.ndarray, np.ndarray]:
@@ -260,13 +275,11 @@ def validate_trajectory(
         raise ValueError("period_s must be finite and positive")
     if trajectory.duration_s == 0:
         return
-    count = int(math.ceil(trajectory.duration_s / period_s))
-    for index in range(count + 1):
-        _, velocity, acceleration = trajectory.sample(min(index * period_s, trajectory.duration_s))
-        if np.abs(velocity).max() > velocity_limit_rad_s + 1e-9:
-            raise ValueError("planned trajectory exceeds velocity limit")
-        if np.abs(acceleration).max() > acceleration_limit_rad_s2 + 1e-7:
-            raise ValueError("planned trajectory exceeds acceleration limit")
+    _, _, speed, acceleration = sample_curve(trajectory, period_s)
+    if speed.max() > velocity_limit_rad_s + 1e-9:
+        raise ValueError("planned trajectory exceeds velocity limit")
+    if acceleration.max() > acceleration_limit_rad_s2 + 1e-7:
+        raise ValueError("planned trajectory exceeds acceleration limit")
 
 
 def absolute_targets(start: Iterable[float], deltas: Iterable[Iterable[float]]) -> np.ndarray:
@@ -277,3 +290,26 @@ def absolute_targets(start: Iterable[float], deltas: Iterable[Iterable[float]]) 
         q = q + np.asarray(list(delta), dtype=np.float64)
         values.append(q.copy())
     return np.asarray(values, dtype=np.float64)
+
+
+def check_stop_and_jerk(plan, limit):
+    """Check both sides of each knot and the interior vertex of quadratic jerk."""
+    v, a = plan.knot_velocity, plan.knot_acceleration
+    if not all(np.isfinite(x).all() for x in (v, a, plan.segment_duration_s)):
+        raise ValueError("nonfinite trajectory derivatives")
+    if np.any(v[[0, -1]]) or np.any(a[[0, -1]]):
+        raise ValueError("window must start and finish at rest")
+    if not math.isfinite(limit) or limit <= 0:
+        raise ValueError("invalid jerk limit")
+    dt = plan.segment_duration_s[:, None]
+    delta = np.diff(np.vstack((plan.start, plan.targets)), axis=0)
+    v0, v1 = v[:-1] * dt, v[1:] * dt
+    a0, a1 = a[:-1] * dt**2, a[1:] * dt**2
+    c = 6 * (10*delta - 6*v0 - 4*v1 - 1.5*a0 + 0.5*a1)
+    b = 24 * (-15*delta + 8*v0 + 7*v1 + 1.5*a0 - a1)
+    a = 60 * (6*delta - 3*v0 - 3*v1 - 0.5*a0 + 0.5*a1)
+    u = np.clip(np.divide(-b, 2*a, out=np.zeros_like(b), where=a != 0), 0, 1)
+    peak = np.maximum.reduce([abs(c), abs(a+b+c), abs((a*u+b)*u+c)]) / dt**3
+    if not np.isfinite(peak).all() or peak.max() > limit:
+        i, j = np.unravel_index(peak.argmax(), peak.shape)
+        raise ValueError(f"jerk limit exceeded step={i+1} J{j+1} peak={peak[i,j]:.6f} rad/s^3")

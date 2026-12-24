@@ -128,6 +128,33 @@ async function connectService() {
   }
 }
 
+$('#stop-loop').addEventListener('click', async () => {
+  try {
+    const reply = await api('/api/closed-loop/stop', {method: 'POST'});
+    if (!reply.stop_confirmed) throw new Error('控制器未确认停止');
+    notify('已锁存停止请求');
+    await refreshStatus();
+  } catch (error) {
+    notify(error.message, true);
+  }
+});
+
+function renderLoop(data) {
+  const state = data.state;
+  const loop = state.closed_loop;
+  const task = data.task;
+  const result = task?.success == null ? '目标未确认' : (task.success ? '成功' : '未成功');
+  const progress = loop?.executed_steps == null ? '无执行进度' :
+    `${loop.executed_steps.toFixed(1)} / ${loop.accepted_steps} 步 · 剩余 ${loop.remaining_s.toFixed(2)} s`;
+  const phase = state.stop_requested ? (state.stop_confirmed ? '已停止' : '停止待确认') :
+    (task?.phase || loop?.state || '空闲');
+  $('#loop-progress').textContent = [phase, progress, result, task?.error].filter(Boolean).join(' · ');
+  const xyz = state.O_T_EE?.slice(12, 15).map(x => x.toFixed(4)).join(', ') || '无实测值';
+  const width = state.gripper_width_m == null ? '未知' : (state.gripper_width_m * 1000).toFixed(1) + ' mm';
+  $('#loop-feedback').textContent = `末端 XYZ (m)  ${xyz} · 夹爪 ${width} · ${state.gripper_is_grasped ? '已抓取' : '未抓取'} · ${state.collision ? '碰撞报警' : '无碰撞报警'}`;
+  $('#stop-loop').disabled = !data.dashboard_motion_enabled || !loop || state.stop_confirmed;
+}
+
 async function refreshStatus() {
   try {
     const data = await api('/api/status');
@@ -141,12 +168,13 @@ async function refreshStatus() {
     $('#controller-status').textContent = status.controller_status;
     $('#actions-count').textContent = status.actions_executed;
     $('#uptime').textContent = `${status.uptime_s.toFixed(0)} s`;
-    const stateAge = Math.max(0, Date.now() / 1000 - state.timestamp);
-    $('#state-age').textContent = `${stateAge.toFixed(2)} s`;
+    renderLoop(data);
+    const stateAge = state.feedback_age_s;
+    $('#state-age').textContent = Number.isFinite(stateAge) ? `${stateAge.toFixed(3)} s` : '—';
     data.q.forEach((value, index) => {
       $(`#joint-${index + 1}`).textContent = Number(value).toFixed(6);
     });
-    const enabled = Boolean(data.dashboard_motion_enabled && status.mode !== 'read-only' && status.mode !== 'dry-run');
+    const enabled = Boolean(data.dashboard_motion_enabled && !state.stop_requested && !state.closed_loop && status.mode !== 'read-only' && status.mode !== 'dry-run');
     const permission = $('#permission-card');
     permission.className = `permission ${enabled ? 'enabled' : ''}`;
     $('#permission').textContent = enabled ? '执行已启用' : '只读模式';
@@ -159,13 +187,15 @@ async function refreshStatus() {
     if (activePlan) updateExecuteButton();
   } catch (error) {
     currentStatus = null;
+    $('#loop-progress').textContent = '反馈中断，停止状态未知';
+    $('#loop-feedback').textContent = '无实时反馈';
     $('#mode-heading').textContent = 'Robot Server 离线';
     $('#mode-description').textContent = 'Panda2018 Robot Server 未连接。请点击上方“连接 / 重试”按钮。';
   }
 }
 
 function updateExecuteButton() {
-  const enabled = actionConfirmed && activePlan && currentStatus && currentStatus.dashboard_motion_enabled;
+  const enabled = actionConfirmed && activePlan && currentStatus && currentStatus.dashboard_motion_enabled && !currentStatus.state.stop_requested && !currentStatus.state.closed_loop;
   $('#execute').disabled = !enabled;
 }
 

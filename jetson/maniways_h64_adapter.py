@@ -31,4 +31,13 @@ def native_h64_actions(reply: dict[str, Any]) -> list[list[float]]:
         raise ValueError(f"expected {NATIVE_HORIZON} model actions")
     if any(not isinstance(action, list) or len(action) not in (7, 8) for action in actions):
         raise ValueError("expected 7 arm dimensions with an optional gripper dimension")
+    if any(type(x) not in (int, float) or not math.isfinite(x)
+           for row in actions for x in row):
+        raise ValueError("nonfinite H64 output")
+    if reply.get("model_mode") == "pickcube" and (
+            any(len(row) != 8 for row in actions) or interval != NATIVE_INTERVAL_S or
+            reply.get("action_semantics") != "joint_delta_rad_plus_gripper" or
+            reply.get("units") != ["rad"] * 7 + ["normalized"] or
+            reply.get("joint_order") != [f"J{i}" for i in range(1, 8)]):
+        raise ValueError("PickCube requires H64x8 at 20 Hz with ordered J1-J7 and gripper")
     return actions

@@ -60,6 +60,18 @@ int main() {
     catch (const std::runtime_error&) { closed = true; }
     assert(closed);
 
+    TrajectoryQueue halted;
+    halted.append({segment, segment, segment}, start);
+    assert(halted.advance_or_close());
+    assert(std::abs(halted.progress().remaining_s - 0.15) < 1e-10);
+    halted.close();
+    assert(!halted.advance_or_close());
+    assert(halted.progress().completed_segments == 0);
+    bool rejected = false;
+    try { halted.pop_segment(); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected);
+
     // Every accepted window is executed, whichever side wins the closing race.
     for (int round = 0; round < 2000; ++round) {
         TrajectoryQueue race(2);

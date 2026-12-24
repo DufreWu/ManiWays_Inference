@@ -87,7 +87,16 @@
           <article class="metric"><span class="metric-icon blue">⌁</span><div><small>控制器</small><strong id="controller-status">—</strong></div></article>
           <article class="metric"><span class="metric-icon violet">↗</span><div><small>已执行动作</small><strong id="actions-count">—</strong></div></article>
           <article class="metric"><span class="metric-icon green">◷</span><div><small>运行时长</small><strong id="uptime">—</strong></div></article>
-          <article class="metric"><span class="metric-icon amber">◌</span><div><small>状态时延</small><strong id="state-age">—</strong></div></article>
+          <article class="metric"><span class="metric-icon amber">◌</span><div><small>控制器反馈年龄</small><strong id="state-age">—</strong></div></article>
+        </section>
+
+        <section class="panel joints-panel" aria-label="闭环任务">
+          <div class="section-heading">
+            <div><h2>闭环任务</h2><p id="loop-progress" aria-live="polite">等待读取控制器进度</p></div>
+            <button type="button" class="icon-button" id="stop-loop" disabled>停止闭环</button>
+          </div>
+          <p id="loop-feedback">等待夹爪及末端反馈</p>
+          <small>软件停止后需重启机器人服务。紧急情况请使用现场急停。</small>
         </section>
 
         <section class="workspace">
@@ -210,6 +219,6 @@
       <div class="dialog-actions"><button id="ssh-cancel" class="icon-button" type="button">取消</button><button id="ssh-submit" class="secondary" type="submit">连接并启动服务</button></div>
     </form>
   </dialog>
-  <script src="/static/app.js?v=8" defer></script>
+  <script src="/static/app.js?v=9" defer></script>
 </body>
 </html>

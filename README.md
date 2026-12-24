@@ -1,6 +1,6 @@
 # ManiWays Inference
 
-ManiWays 保留原有三相机观测、A028-K4 推理接口和零动作 mock 模型实现，并将机器人控制从 Jetson 分离到 Panda2018。
+当前模型为 A033 Real R5 checkpoint-12000，使用 EMA 和 FP32。保留 A028-K4 和零动作 mock 接口。分阶段验收见 [PLAN.md](PLAN.md)。
 
 ## 分布式拓扑
 
@@ -54,12 +54,12 @@ Jetson 部署、防火墙、SSH 转发、显式运动启用和 mock 集成测试
 
 `config/robot.yaml` 明确区分：
 
-- `model_action_interval_s: 0.05`：A028-K4 动作语义间隔，仅用于校验模型元数据，不传给控制器。
+- `model_action_interval_s: 0.05`：闭环各目标点的时间间隔。
 - `trajectory_duration_s: 0.5`：Panda2018 实际执行一个关节增量所用的最短安全时长。
 
-这避免把模型的 20 Hz 间隔误当作可以被 libfranka 执行的 0.05 秒五次多项式轨迹。Jetson 每轮仍只消费模型 horizon 的第一步并重新规划，因此有效控制频率由采集、推理、网络和轨迹时长共同决定。不得为匹配 20 Hz 而绕过 C++ 的 0.5 到 10 秒轨迹时长限制。
+旧单步路径只取第一步，保留 0.5 到 10 秒时长限制。闭环队列使用独立的窗口校验与连续五次插值，默认拒绝无法按 20 Hz 执行的轨迹。
 
-`hardware_min` 和 `hardware_max` 必须按现场机型和风险评估显式填写。默认 `null` 会阻止 read-only/hardware 控制器启动。不要直接使用模拟关节范围。
+`hardware_min` 和 `hardware_max` 必须按现场机型和风险评估显式填写。仓库已有数值，仍须现场核对。若置为 `null` 会阻止 read-only/hardware 控制器启动。不要直接使用模拟关节范围。
 
 ## 安装
 
@@ -110,7 +110,7 @@ C++ 继续保留以下检查：
 - 硬件起始观测与命令位置偏差不超过 0.005 rad；
 - 实时过程中的实际位置与期望位置偏差不超过 0.02 rad。
 
-服务器还在网络动作执行前检查 `expected_q`，偏差超过 `expected_state_tolerance_rad` 时拒绝动作。Jetson 使用本机 `time.monotonic()` 只测量 HTTP 请求往返时间，不比较 Jetson 与 Panda2018 的 wall-clock。Panda2018 使用服务端 `time.monotonic()` 对状态快照和一次性验证命令执行 `max_age_s` 过期检查，因此跨设备时钟偏移不影响状态有效性。当前未实现环境碰撞检测、完整动力学验证或独立看门狗。网络断开、进程退出和软件 dry-run 不能替代急停。
+服务器还在网络动作执行前检查 `expected_q`，偏差超过 `expected_state_tolerance_rad` 时拒绝动作。Jetson 使用本机 `time.monotonic()` 只测量 HTTP 请求往返时间，不比较 Jetson 与 Panda2018 的 wall-clock。Panda2018 使用服务端 `time.monotonic()` 对状态快照和一次性验证命令执行 `max_age_s` 过期检查，因此跨设备时钟偏移不影响状态有效性。队列增加静态球体碰撞检查与软件心跳。未验证完整动力学、动态障碍物或独立硬件看门狗。网络断开、进程退出和软件 dry-run 不能替代急停。
 
 ## 机器人 HTTP API（9000）
 
@@ -162,7 +162,7 @@ conda activate maniways
 python3 -m server.inference_server
 ```
 
-RTX 的 `config/model.yaml` 当前启用 A028-K4 RDT。若需零动作集成测试，可显式切换为 mock；RDT 模式不会回退到标准 RDT。
+RTX 的 `config/model.yaml` 当前启用 PickCube，使用 `pickcube` 下的精度和权重设置。若需零动作集成测试，可显式切换为 mock；RDT 模式不会回退到标准 RDT。
 
 ### ManiWays A028-K4 runtime
 
@@ -269,21 +269,44 @@ python3 -m jetson.vla_client --local --steps 3
 
 ## VLA 协议与模型
 
-Jetson 继续向 `POST /infer` 发送 `id`、`instruction`、7 关节 `q`、三视角 Base64 JPEG、`camera_metadata`、`task_id` 和两帧 `image_history`（相隔一个控制周期；任务首帧的历史为 `null`）。`--instruction` 默认取 `config/model.yaml` 的 `instruction`，启动时与推理服务 `GET /status` 核对。服务返回 1 到 64 个 `joint_delta_rad` 动作以及 `horizon`、`action_interval_s`、`joint_order` 和模型模式。Jetson 校验请求 ID、动作维度、有限值、单关节增量、观察时效和模型动作间隔。
+Jetson 继续向 `POST /infer` 发送 `id`、`instruction`、7 关节 `q`、三视角 Base64 图像（实机 PickCube 使用无损 PNG，兼容 JPEG）、`camera_metadata`、`task_id` 和两帧 `image_history`（相隔一个控制周期；任务首帧的历史为 `null`）。`--instruction` 默认取 `config/model.yaml` 的 `instruction`，启动时与推理服务 `GET /status` 核对。PickCube 服务返回 64 个 `joint_delta_rad_plus_gripper` 动作以及 `horizon`、`action_interval_s`、`joint_order` 和模型模式。Jetson 校验请求 ID、动作维度、有限值、单关节增量、观察时效和模型动作间隔。
 
-A028-K4 的语言、视觉、归一化和检查点约束仍由 `server/vla_model.py` 与 `server/preprocessing.py` 实现；本次重构没有替换模型实现。`config/model.yaml` 默认的 mock 模式不加载 GPU 权重，`rdt` 模式只接受已验证的 ManiWays 专用 runtime。
+A028-K4 的语言、视觉、归一化和检查点约束仍由 `server/vla_model.py` 与 `server/preprocessing.py` 实现；本次重构没有替换模型实现。显式 mock 模式不加载 GPU 权重，`rdt` 模式只接受已验证的 ManiWays 专用 runtime。
 
 ### 闭环时间线
 
 - 控制器通过 `GET /trajectory/closed-loop-status` 报告已接收/已执行的步数与窗口、剩余时长和已完成的窗口 ID。
-- 剩余时长不大于 `max(closed_loop_prefetch_steps × 周期, 1.25 × 实测延迟)` 且机器人已经开始执行时，才采集下一次观测。
+- 剩余时长不大于 `max(closed_loop_prefetch_steps × 周期, 1.25 × 实测延迟)` 且机器人已经开始执行时，才选取下一次同步观测。采集线程持续运行。
 - 预测以绝对目标保存。交接时丢弃已过期的步，其余目标值不变，再换算为相对队尾的增量。
 - 观测超过 `closed_loop_max_observation_age_s`、回复与请求不符、队列已满或控制器已停止时，不再下发新窗口。
 - 人工确认后会开始新任务，重新取观测并重新推理；确认前的预测只作预览。
 - 轨迹从 `q_d` 起算并检查整条插值曲线。`q_d` 在校验后变化超过 1e-5 rad 时必须重新校验。
-- 闭环尚不支持夹爪：带夹爪列的窗口会被 robot server 拒绝。
+- 夹爪第八维的开合变化在对应段结束时触发。相同目标去重，重叠指令、抓取失败或抓取丢失会中断执行。夹爪小幅越界截断仅限旧 dry-run 预览，闭环仍严格拒绝越界。
+- 每个窗口的端点速度和加速度为零。窗口之间可连续交接，不保证以非零速度穿越边界。队列按任务隔离，每个服务实例只运行一个闭环任务，完成或停止后重启服务再进行下一次任务。
 
 `robot/` 的控制器协议已变化，更新后必须在 Panda2018 重新编译 `franka_controller`。
+
+### 无物理运动验收
+
+三端同步仓库根目录文件，包括 `pickcube_views.py`。Panda2018 的 C++ 状态协议已从 21 个值扩充到 46 个值。更新时先停止原服务，重新构建，避免使用旧二进制。可在开发机根目录按下列方式复现模拟、dry-run 和两窗口 H64×8 测试。测试自动使用回环 HTTP、合成图像和替身策略。
+
+```bash
+cmake -S . -B build -DWITH_FRANKA=OFF
+cmake --build build -j4
+./build/trajectory_queue_test
+python3 -m unittest discover -s tests -p test_pipeline.py -k timed_h64 -v
+python3 -m unittest discover -s tests -v
+```
+
+实机只读验证要求 Panda2018 已用 `WITH_FRANKA=ON` 构建并运行 `--mode read-only`。Jetson 可运行 `python3 -m jetson.vla_client --cameras --dry-run --steps 2`。单次 `/trajectory/validate` 通过只证明该接口的检查通过。闭环在提交前还需通过拟合、jerk、停止包络和场景检查。离线降速结果不会自动下发。
+
+### 反馈、监控和现场参数
+
+- Jetson 独立采集图像和状态并保存 12 组三路图像、64 份状态。使用本机单调时间估计曝光时刻与状态采样时刻，按每个相机时间戳和网络往返延迟检查偏差。默认同步容差 35 ms。首帧由策略填充背景，后续历史目标间隔 50 ms，容差最多 25 ms。同步依赖相机时间戳对应本机系统时间，须实测偏差。
+- `/state` 增加 `dq`、列主序 `O_T_EE`、夹爪宽度与抓取标志、反馈年龄、碰撞和停止状态。模拟末端位姿为 null。Dashboard 在 Jetson 同一工作目录读取任务摘要。无独立目标证据时只显示抓取和完成情况，不能判定搬运成功。绿球投影和 RTC 仅预留接口。
+- `fit_max_error_rad` 默认为 0。正值启用带关节范围和偏差约束的二次拟合，保持起点、终点和原时序，实际拟合目标随回执返回。速度、加速度和 jerk 由拟合后的检查器裁决，违反限制即拒绝。位置和 jerk 检查曲线极值，速度、加速度和碰撞按 1 ms 网格检查。
+- 真机队列默认关闭。现场须核定 `hardware_jerk_rad_s3` 和 `collision_scene`，不得使用模拟参数。场景字段 `mdh` 为七行改进 DH 参数 [a, alpha, d, offset]，单位 m、rad。`link_spheres` 为 [连杆编号 1–7, x, y, z, 半径]，使用各自局部坐标。`obstacle_spheres` 为基座系 [x, y, z, 半径]。覆盖范围须包含工具、负载和现场障碍。自碰撞检查排除相邻连杆。正值 `stop_margin_rad` 为七轴制动余量，`stop_margin_m` 为每个球的膨胀余量，需覆盖延迟、跟踪误差、采样间隙和最坏制动位移。静态包络不提供真实制动动力学证明。
+- 除原服务和客户端授权、相机与人工确认外，真机队列要求 `closed_loop_enabled`、模型窗口和闭环权限。定时夹爪独立要求服务端 `--enable-timed-gripper`。控制线程检查任务心跳，超过 500 ms 会中断。Dashboard 查询不会续期。授权控制台可请求 `POST /trajectory/stop`，锁存后拒绝续接。停止确认指软件处理完成，无法替代现场急停、实测静止或独立保护。旧同步动作不支持本接口抢占。
 
 ## 独立单关节运动测试
 

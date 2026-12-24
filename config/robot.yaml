@@ -37,3 +37,13 @@ gripper_initial_position_m: 0.04
 gripper_open_position_m: 0.04
 gripper_close_threshold: -0.25
 gripper_open_threshold: 0.25
+
+# Simulation only. Physical queued motion needs a site-approved jerk bound.
+sim_jerk_rad_s3: 100.0
+hardware_jerk_rad_s3: null
+observation_max_skew_s: 0.035
+state_poll_s: 0.02
+# Optional box-constrained QP. Zero preserves the raw knots.
+fit_max_error_rad: 0.0
+# Site-specific modified DH rows, bounding spheres and validated stop margins.
+collision_scene: null

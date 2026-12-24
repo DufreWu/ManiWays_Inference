@@ -439,13 +439,6 @@ class PickCubeModel:
         "external_top": "left",
     }
 
-    # Training framing of the 1280x720 cameras.
-    _CAMERA_SHAPE = (720, 1280)
-    _FIXED_COLUMNS = slice(280, 1000)  # centered 720x720
-    _WRIST_COLUMNS = slice(400, 1264)  # columns 400-1263, padded to a square
-    _WRIST_SIZE = (384, 320)
-    _WRIST_PADDING = 32
-
     def __init__(self, model_config):
         self.device = model_config.get("device", "cuda:0")
         self.source_path = _resolve_config_path(model_config["source_path"])
@@ -535,23 +528,11 @@ class PickCubeModel:
         return prepared
 
     def _training_view(self, image, protocol_view):
-        """Reproduce the training crop instead of stretching the full frame."""
-        import cv2
-
-        if image.shape[:2] != self._CAMERA_SHAPE or self.native_image_size != (384, 384):
-            raise ModelInferenceError(
-                f"PickCube camera {protocol_view} is {image.shape[1]}x{image.shape[0]}; "
-                f"expected 1280x720 for a 384x384 policy or the native "
-                f"{self.native_image_size[1]}x{self.native_image_size[0]}"
-            )
-        if protocol_view != "wrist":
-            return cv2.resize(
-                image[:, self._FIXED_COLUMNS], (384, 384), interpolation=cv2.INTER_AREA)
-        resized = cv2.resize(
-            image[:, self._WRIST_COLUMNS], self._WRIST_SIZE, interpolation=cv2.INTER_AREA)
-        return cv2.copyMakeBorder(
-            resized, self._WRIST_PADDING, self._WRIST_PADDING, 0, 0,
-            cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        from pickcube_views import PickCubeViews
+        try:
+            return PickCubeViews.training_view(image, protocol_view, self.native_image_size)
+        except ValueError as exc:
+            raise ModelInferenceError(str(exc)) from exc
 
     @staticmethod
     def _absolute_to_deltas(actions, q):

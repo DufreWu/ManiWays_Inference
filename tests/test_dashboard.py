@@ -86,6 +86,13 @@ class DashboardIntegration(unittest.TestCase):
             self.assertEqual(self.client.state()["q"], before)
             self.assertEqual(self.client.status()["actions_executed"], 0)
 
+    def test_stop_permission_and_latch(self):
+        with TestClient(self.app()) as web:
+            self.assertEqual(web.post("/api/closed-loop/stop").status_code, 403)
+        with TestClient(self.app(enabled=True)) as web:
+            self.assertTrue(web.post("/api/closed-loop/stop").json()["stop_confirmed"])
+            self.assertTrue(web.get("/api/status").json()["state"]["stop_requested"])
+
     def test_enabled_mock_mode_executes_and_verifies_once(self):
         with TestClient(self.app(enabled=True)) as web:
             plan = self.preview(web)

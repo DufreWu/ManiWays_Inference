@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import threading
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -39,6 +40,13 @@ from server.vla_model import (
 
 
 class Pipeline(unittest.TestCase):
+    def setUp(self):
+        logs = tempfile.TemporaryDirectory()
+        self.addCleanup(logs.cleanup)
+        redirect = patch("jetson.task_monitor.TASK_FILE", Path(logs.name)/"task.json")
+        redirect.start()
+        self.addCleanup(redirect.stop)
+
     def test_native_timing_rejection_only_previews_locally(self):
         cfg = config("robot")
         state = dict(q=list(cfg["initial_q"]), q_d=list(cfg["initial_q"]), mode="read-only", state_id="2")
@@ -728,3 +736,41 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(positions[0], robot_cfg["initial_q"][0])
         self.assertTrue(0 < positions[1] < 30e-5 - 1e-9)
         self.assertTrue(positions[1] < positions[2] < 60e-5 - 1e-9)
+
+    def test_pickcube_dry_run_then_timed_h64(self):
+        policy, url = self.pickcube_server()
+        robot_cfg = dict(config("robot"), closed_loop_prefetch_steps=10,
+                         fit_max_error_rad=.0001)
+        backend = RobotBackend("mock", robot_cfg, executable=ROOT/"build/franka_controller", robot_ip="-")
+        server = create_robot_server("127.0.0.1", 0, backend)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(backend.close)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        network = dict(config("network"), port=int(url.rsplit(":", 1)[1]),
+                       robot_server_port=server.server_port)
+        settings = {"network": network, "robot": robot_cfg,
+                    "camera": dict(config("camera"), width=384, height=384)}
+        positions = []
+        predict = policy.predict
+
+        def pick(qpos, previous, current):
+            positions.append(float(qpos[7]))
+            values = predict(qpos, previous, current)
+            values[:, 7] = -1.
+            return values
+
+        with patch.object(policy, "predict", pick), \
+                patch("jetson.vla_client.config", lambda name: settings.get(name) or config(name)):
+            with patch("sys.argv", ["vla_client", "--local", "--dry-run"]):
+                vla_client.main()
+            self.assertEqual(backend.closed_loop_status()["accepted_windows"], 0)
+            self.assertFalse(backend.state()["gripper_is_grasped"])
+            with patch("sys.argv", ["vla_client", "--local", "--closed-loop", "--vla-chunk",
+                                   "--steps", "2", "--execution-window-steps", "20"]):
+                vla_client.main()
+        self.assertEqual(policy.seeds, [0, 1])
+        self.assertEqual([x is None for x in policy.histories], [True, True, False])
+        self.assertEqual(positions, [.04, .04, 0.])
+        self.assertTrue(backend.state()["gripper_is_grasped"])
+        self.assertEqual(backend.closed_loop_status()["completed_windows"], 2)

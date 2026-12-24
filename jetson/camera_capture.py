@@ -127,6 +127,7 @@ class Cameras:
                 if status != self._sl.ERROR_CODE.SUCCESS:
                     raise RuntimeError(f"grab failed for {name}: {status}")
 
+        synthetic_stamp = time.time_ns()
         frames = {}
         metadata = {}
         for i, name in enumerate(VIEWS):
@@ -160,17 +161,22 @@ class Cameras:
                 frame[:, :, i] = 128
                 camera_metadata = {
                     "serial_number": None,
-                    "timestamp_ns": time.time_ns(),
+                    "timestamp_ns": synthetic_stamp,
                     "calibration": None,
                 }
 
+            if self.cfg.get("pickcube_lossless"):
+                from pickcube_views import PickCubeViews
+                frame = PickCubeViews.training_view(frame, name)
+                extension, options = ".png", [cv2.IMWRITE_PNG_COMPRESSION, 1]
+            else:
+                extension, options = ".jpg", [cv2.IMWRITE_JPEG_QUALITY, self.cfg["jpeg_quality"]]
             # cv2.imencode expects BGR channel order.
             ok, data = cv2.imencode(
-                ".jpg", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR),
-                [cv2.IMWRITE_JPEG_QUALITY, self.cfg["jpeg_quality"]],
+                extension, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), options,
             )
             if not ok:
-                raise RuntimeError("JPEG encoding failed")
+                raise RuntimeError("image encoding failed")
             frames[name] = base64.b64encode(data).decode("ascii")
             metadata[name] = camera_metadata
         self.last_capture_metadata = metadata

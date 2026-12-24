@@ -1,6 +1,8 @@
 #include "control.hpp"
 #include "trajectory_queue.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <iomanip>
@@ -16,7 +18,24 @@
 // validation and execution means a different curve, which must be validated again.
 constexpr double kPlannedStartTolerance = 1e-5;
 
+struct Feedback {
+    Q dq{};
+    std::array<double, 16> pose{};
+    bool collision = false;
+    std::chrono::steady_clock::time_point sampled{};
+};
+
+long long monotonic_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 struct ClosedLoopState {
+    std::atomic<long long> heartbeat_ms{0};
+    Feedback feedback;
+    std::atomic<bool> stop_requested{false};
+    std::atomic<int> gripper_event{0};
+    std::atomic<bool> grasp_expected{false};
     std::mutex mutex;
     Q measured{};   // q: joint encoders
     Q desired{};    // q_d: controller reference
@@ -29,6 +48,14 @@ struct ClosedLoopState {
 #ifdef WITH_FRANKA
 #include <franka/robot.h>
 #include <franka/gripper.h>
+
+Feedback feedback_of(const franka::RobotState& state) {
+    auto hit = [](double x) { return x != 0.; };
+    return {state.dq, state.O_T_EE,
+            std::any_of(state.joint_collision.begin(), state.joint_collision.end(), hit) ||
+            std::any_of(state.cartesian_collision.begin(), state.cartesian_collision.end(), hit),
+            std::chrono::steady_clock::now()};
+}
 
 void execute(franka::Robot& robot, const Limits& limits, Q observed, Q step) {
     double elapsed = 0;
@@ -112,6 +139,14 @@ void execute_closed_loop(franka::Robot& robot, const Limits& limits,
     try {
         robot.control([&](const franka::RobotState& robot_state,
                           franka::Duration period) -> franka::JointPositions {
+            const auto feedback = feedback_of(robot_state);
+            if (monotonic_ms() - state.heartbeat_ms > 500)
+                throw std::runtime_error("Jetson execution heartbeat expired");
+            if (period.toSec() >= 0.05)
+                throw std::runtime_error("controller skipped a model interval");
+            if (state.stop_requested || feedback.collision)
+                throw std::runtime_error("closed-loop stop or collision");
+            limits.check(robot_state.q, Q{});
             if (first) {
                 start = robot_state.q_d;
                 check_planned_start(planned_start, start);
@@ -131,10 +166,17 @@ void execute_closed_loop(franka::Robot& robot, const Limits& limits,
             elapsed += period.toSec();
             if (elapsed >= active_segment->duration) {
                 elapsed -= active_segment->duration;
+                int empty = 0;
+                if (active_segment->gripper_event &&
+                    !state.gripper_event.compare_exchange_strong(empty, active_segment->gripper_event))
+                    throw std::runtime_error("gripper event overlapped an unconfirmed event");
                 start = active_segment->target;
                 active_segment = queue.advance_or_close();
+                if (state.stop_requested)
+                    throw std::runtime_error("stop during handoff");
                 if (!active_segment) {
                     std::lock_guard<std::mutex> lock(state.mutex);
+                    state.feedback = feedback;
                     state.measured = robot_state.q;
                     state.desired = robot_state.q_d;
                     state.command = start;
@@ -151,6 +193,7 @@ void execute_closed_loop(franka::Robot& robot, const Limits& limits,
             }
             {
                 std::lock_guard<std::mutex> lock(state.mutex);
+                state.feedback = feedback;
                 state.measured = robot_state.q;
                 state.desired = robot_state.q_d;
                 state.command = command;
@@ -162,11 +205,12 @@ void execute_closed_loop(franka::Robot& robot, const Limits& limits,
         state.active = false;
         state.completed = true;
     } catch (const std::exception& exc) {
+        state.stop_requested = true;
         queue.close();
         std::lock_guard<std::mutex> lock(state.mutex);
         state.active = false;
         state.completed = true;
-        state.error = exc.what();
+        if (state.error.empty()) state.error = exc.what();
     }
 }
 #endif
@@ -181,6 +225,7 @@ int main(int argc, char** argv) try {
         limits.high[i] = std::stod(argv[12 + i]);
     }
     Q q{0, 0, 0, -1.5, 0, 1.5, 0};  // measured
+    Feedback feedback;
     Q q_desired = q;
     Q q_command = q;
 #ifdef WITH_FRANKA
@@ -200,33 +245,39 @@ int main(int argc, char** argv) try {
     TrajectoryQueue trajectory_queue(2);
     ClosedLoopState closed_loop_state;
     std::thread closed_loop_thread;
-    // Any exit path must let accepted motion finish: destroying a joinable thread
-    // would terminate the process in the middle of a trajectory.
+    std::thread gripper_thread;
+    // Latch stop before joining workers on EOF or protocol failure.
     struct JoinOnExit {
         TrajectoryQueue& queue;
         std::thread& thread;
+        ClosedLoopState& state;
+        std::thread& worker;
         ~JoinOnExit() {
+            state.stop_requested = true;
             queue.close();
             if (thread.joinable()) thread.join();
+            if (worker.joinable()) worker.join();
         }
-    } join_on_exit{trajectory_queue, closed_loop_thread};
+    } join_on_exit{trajectory_queue, closed_loop_thread, closed_loop_state, gripper_thread};
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line == "state") {
-            // Three separate vectors: measured q, desired q_d, last command.
+            // q, q_d, last command, dq, column-major O_T_EE, collision, age.
 #ifdef WITH_FRANKA
             if (robot) {
                 std::lock_guard<std::mutex> lock(closed_loop_state.mutex);
-                if (!closed_loop_state.error.empty()) {
+                if (!closed_loop_state.error.empty() && closed_loop_thread.joinable()) {
                     std::cout << "error " << closed_loop_state.error << std::endl;
                     continue;
                 }
                 if (closed_loop_state.active) {
+                    feedback = closed_loop_state.feedback;
                     q = closed_loop_state.measured;
                     q_desired = closed_loop_state.desired;
                     q_command = closed_loop_state.command;
                 } else {
                     const auto measured = robot->readOnce();
+                    feedback = feedback_of(measured);
                     q = measured.q;
                     q_desired = measured.q_d;
                     q_command = closed_loop_state.completed ? closed_loop_state.command
@@ -234,12 +285,43 @@ int main(int argc, char** argv) try {
                 }
             } else
 #endif
-            q_desired = q_command = q;
+            {
+                q_desired = q_command = q;
+                feedback.sampled = std::chrono::steady_clock::now();
+            }
             limits.check(q, Q{});
-            for (const Q* values : {&q, &q_desired, &q_command})
+            for (const Q* values : {&q, &q_desired, &q_command, &feedback.dq})
                 for (double x : *values) std::cout << std::setprecision(17) << x << ' ';
-            std::cout << std::endl;
+            for (double x : feedback.pose) std::cout << x << ' ';
+            std::cout << feedback.collision << ' '
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now()
+                                                       - feedback.sampled).count() << std::endl;
             ready = true;
+            continue;
+        }
+        if (line == "heartbeat") {
+            closed_loop_state.heartbeat_ms = monotonic_ms();
+            std::cout << "ok" << std::endl;
+            continue;
+        }
+        if (line == "closed-loop-stop") {
+            closed_loop_state.stop_requested = true;
+            trajectory_queue.close();
+#ifdef WITH_FRANKA
+            if (robot && closed_loop_thread.joinable()) {
+                bool active;
+                {
+                    std::lock_guard<std::mutex> lock(closed_loop_state.mutex);
+                    active = closed_loop_state.active;
+                }
+                if (active) robot->stop();
+                if (closed_loop_state.gripper_event && !gripper->stop())
+                    throw std::runtime_error("gripper stop unconfirmed");
+                closed_loop_thread.join();
+                if (gripper_thread.joinable()) gripper_thread.join();
+            }
+#endif
+            std::cout << "stopped" << std::endl;
             continue;
         }
         if (line == "closed-loop-status") {
@@ -249,7 +331,7 @@ int main(int argc, char** argv) try {
                 std::cout << "error " << closed_loop_state.error << std::endl;
                 continue;
             }
-            const char* name = closed_loop_state.active ? "active"
+            const char* name = (closed_loop_state.active || closed_loop_state.gripper_event) ? "active"
                 : closed_loop_state.completed ? "completed" : "idle";
             double elapsed = 0.;
             if (closed_loop_state.active && progress.active_duration_s > 0.)
@@ -269,6 +351,13 @@ int main(int argc, char** argv) try {
                 const auto measured = gripper->readOnce();
                 gripper_width = measured.width;
                 gripper_is_grasped = measured.is_grasped;
+                if (!closed_loop_state.stop_requested && !closed_loop_state.gripper_event &&
+                    closed_loop_state.grasp_expected &&
+                    !gripper_is_grasped) {
+                    closed_loop_state.stop_requested = true;
+                    std::cout << "error grasp lost" << std::endl;
+                    continue;
+                }
             }
 #endif
             std::cout << std::setprecision(17) << gripper_width << ' '
@@ -310,7 +399,7 @@ int main(int argc, char** argv) try {
                     gripper_is_grasped = true;
                     std::cout << "grasped" << std::endl;
                 } else {
-                    gripper_width = 0.04;
+                    gripper_width = 0.08;
                     gripper_is_grasped = false;
                     std::cout << "open" << std::endl;
                 }
@@ -393,6 +482,9 @@ int main(int argc, char** argv) try {
                         for (auto& value : *values)
                             if (!(input >> value) || !std::isfinite(value))
                                 throw std::runtime_error("malformed queued trajectory segment");
+                    if (!(input >> segment.gripper_event) || segment.gripper_event < -1 ||
+                        segment.gripper_event > 1)
+                        throw std::runtime_error("invalid gripper event");
                     for (int joint = 0; joint < 7; ++joint)
                         if (segment.target[joint] < limits.low[joint]
                             || segment.target[joint] > limits.high[joint])
@@ -412,11 +504,39 @@ int main(int argc, char** argv) try {
                 if (robot && !closed_loop_thread.joinable()) {
                     {
                         std::lock_guard<std::mutex> lock(closed_loop_state.mutex);
+                        closed_loop_state.feedback = feedback;
                         closed_loop_state.measured = q;
                         closed_loop_state.desired = q_desired;
                         closed_loop_state.command = q_command;
+                        closed_loop_state.heartbeat_ms = monotonic_ms();
                         closed_loop_state.active = true;
                     }
+                    gripper_thread = std::thread([&] {
+                        auto& state = closed_loop_state;
+                        try {
+                            while (!state.stop_requested) {
+                                const int event = state.gripper_event.load();
+                                if (!event) {
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                    continue;
+                                }
+                                if (state.stop_requested) break;
+                                const bool ok = event < 0
+                                    ? gripper->grasp(0., 0.1, 20., 0.005, 0.005)
+                                    : gripper->move(0.08, 0.1);
+                                const auto measured = gripper->readOnce();
+                                if (!ok || (event < 0 ? !measured.is_grasped :
+                                             measured.is_grasped || !(measured.width >= 0.079)))
+                                    throw std::runtime_error("timed gripper feedback not confirmed");
+                                state.grasp_expected = event < 0;
+                                state.gripper_event = 0;
+                            }
+                        } catch (const std::exception& e) {
+                            state.stop_requested = true;
+                            std::lock_guard<std::mutex> guard(state.mutex);
+                            state.error = e.what();
+                        }
+                    });
                     closed_loop_thread = std::thread(
                         [&robot, &limits, observed = q, expected_start, &trajectory_queue,
                          &closed_loop_state] {
@@ -452,6 +572,10 @@ int main(int argc, char** argv) try {
                     }
                 }
                 q = segment.target;
+                if (segment.gripper_event) {
+                    gripper_is_grasped = segment.gripper_event < 0;
+                    gripper_width = gripper_is_grasped ? 0. : 0.08;
+                }
                 trajectory_queue.complete_active();
                 std::cout << "done" << std::endl;
             } catch (const std::exception& error) {

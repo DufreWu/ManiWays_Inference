@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, Future
+from concurrent.futures import ThreadPoolExecutor, Future, wait
+from .action_buffer import CommittedActions
 from dataclasses import dataclass
 import math
 import threading
@@ -261,7 +262,13 @@ class HardwareClosedLoopRunner:
     def __init__(self, infer_window: Callable[[], Prediction], append_window, status_window,
                  window_steps, windows, *, interval_s, prefetch_steps,
                  max_observation_age_s, latency_margin=1.25, poll_interval_s=0.01,
-                 completion_timeout_s=180.0, clock=time.monotonic, sleep=time.sleep):
+                 completion_timeout_s=180.0, clock=time.monotonic, sleep=time.sleep,
+                 stop_loop=None, health_check=None, rtc=None):
+        self.stop_loop = stop_loop
+        self.health_check = health_check or (lambda: None)
+        self.rtc = rtc  # Reserved for future conditioning. No action rewriting.
+        self.buffer = CommittedActions()
+        self.submitting = False
         if windows < 1:
             raise ValueError("windows must be positive")
         if not 1 <= window_steps <= 64:
@@ -289,9 +296,17 @@ class HardwareClosedLoopRunner:
 
     def _predict(self):
         started = self.clock()
-        prediction = self.infer_window()
+        future = self.worker.submit(self.infer_window)
+        while not wait([future], timeout=self.poll_interval_s).done:
+            self.health_check()
+            if self.window_ids:
+                self._active_status()
+            if self.clock() - started > self.max_observation_age_s:
+                raise TimeoutError("inference watchdog expired")
+        prediction = future.result()
+        self.health_check()
         age = self.clock() - prediction.observed_mono
-        if age > self.max_observation_age_s:
+        if not 0 <= age <= self.max_observation_age_s:
             raise RuntimeError(
                 f"prediction {prediction.request_id} expired: observation is {age:.3f} s old, "
                 f"limit {self.max_observation_age_s:.3f} s"
@@ -307,13 +322,28 @@ class HardwareClosedLoopRunner:
             )
         window = Window(prediction.request_id, deltas_from_targets(start, selected),
                         prediction.interval_s, len(prediction.targets))
+        if window.request_id in self.window_ids or prediction.interval_s != self.interval_s:
+            raise RuntimeError("duplicate window or inconsistent model timing")
+        self.health_check()
+        if self.clock() - prediction.observed_mono > self.max_observation_age_s:
+            raise TimeoutError("observation expired before submission")
+        self.submitting = True
         queued = self.append_window(window, start)
+        self.buffer.commit(window, queued)
+        self.submitting = False
         self.endpoint = list(queued["target_q"])
         self.window_ids.append(window.request_id)
         self.latency_s = max(self.latency_s, self.clock() - started)
 
-    def _active_status(self):
+    def _progress(self):
+        self.health_check()
         status = self.status_window()
+        if status["state"] in ("active", "completed"):
+            self.buffer.update(status)
+        return status
+
+    def _active_status(self):
+        status = self._progress()
         if status.get("state") != "active":
             raise RuntimeError(
                 "closed-loop queue underflow: controller stopped before the next window "
@@ -334,6 +364,22 @@ class HardwareClosedLoopRunner:
             self.sleep(self.poll_interval_s)
 
     def run(self):
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vla-infer")
+        try:
+            return self._schedule()
+        except BaseException as exc:
+            if self.stop_loop and (self.window_ids or self.submitting):
+                try:
+                    if not self.stop_loop().get("stop_confirmed"):
+                        raise RuntimeError("missing stop acknowledgment")
+                except Exception as stop_error:
+                    raise RuntimeError(f"stop unconfirmed: {stop_error}; original fault: {exc}") from exc
+            raise
+        finally:
+            # A late HTTP response can never append a window.
+            self.worker.shutdown(wait=False)
+
+    def _schedule(self):
         prediction, started = self._predict()
         latency = self.clock() - started
         window_s = min(self.window_steps, len(prediction.targets)) * self.interval_s
@@ -363,10 +409,10 @@ class HardwareClosedLoopRunner:
     def _wait_for_completion(self):
         deadline = self.clock() + self.completion_timeout_s
         while True:
-            status = self.status_window()
+            status = self._progress()
             state = status.get("state")
             if state == "completed":
-                if status["completed_window_ids"] != self.window_ids:
+                if self.buffer.pending or status["completed_window_ids"] != self.window_ids:
                     raise RuntimeError(
                         "controller did not execute every accepted window: "
                         f"{status['completed_window_ids']} of {self.window_ids}"

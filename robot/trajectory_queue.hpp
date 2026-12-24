@@ -68,6 +68,7 @@ public:
 
     TrajectorySegment pop_segment() {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) throw std::runtime_error("trajectory queue is closed");
         if (queue_.empty()) throw std::runtime_error("trajectory queue underflow");
         return take_front();
     }
@@ -83,6 +84,7 @@ public:
     // append is either executed or rejected, never silently dropped.
     std::optional<TrajectorySegment> advance_or_close() {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_) return std::nullopt;
         finish_active();
         if (queue_.empty()) {
             closed_ = true;
@@ -108,14 +110,19 @@ public:
         result.closed = closed_;
         if (active_) result.active_duration_s = active_->duration;
         result.remaining_s = result.active_duration_s;
-        for (const auto& window : queue_)
-            for (const auto& segment : window) result.remaining_s += segment.duration;
+        std::size_t offset = front_index_;
+        for (const auto& window : queue_) {
+            for (std::size_t i = offset; i < window.size(); ++i)
+                result.remaining_s += window[i].duration;
+            offset = 0;
+        }
         return result;
     }
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         queue_.clear();
+        front_index_ = 0;
         window_ends_.clear();
         active_.reset();
         has_tail_ = false;
@@ -125,9 +132,11 @@ public:
 
 private:
     TrajectorySegment take_front() {
-        active_ = queue_.front().front();
-        queue_.front().erase(queue_.front().begin());
-        if (queue_.front().empty()) queue_.pop_front();
+        active_ = queue_.front()[front_index_];
+        if (++front_index_ == queue_.front().size()) {
+            queue_.pop_front();
+            front_index_ = 0;
+        }
         return *active_;
     }
 
@@ -151,6 +160,7 @@ private:
         return same_values(left, right, tolerance);
     }
 
+    std::size_t front_index_ = 0;
     std::size_t capacity_;
     std::deque<std::vector<TrajectorySegment>> queue_;
     TrajectorySegment tail_{};

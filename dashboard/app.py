@@ -13,7 +13,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from common import ROOT, config
-from jetson.robot_client import RobotClient
+from jetson.robot_client import RobotClient, RobotClientError
+from jetson.task_monitor import task_info
 
 from .audit import AuditLog
 from .cameras import CameraDashboardService
@@ -106,7 +107,21 @@ def create_app(
 
     @app.get("/api/status")
     def status():
-        return call(service.status)
+        data = call(service.status)
+        data["task"] = task_info(data["state"].get("task_id"))
+        return data
+
+    @app.post("/api/closed-loop/stop")
+    def stop_loop():
+        if not enable_motion:
+            raise HTTPException(status_code=403, detail="控制台处于只读模式")
+        try:
+            result = client.stop_loop()
+        except RobotClientError as exc:
+            audit.record("stop", ok=False, message=str(exc))
+            raise HTTPException(status_code=502, detail="未确认停止，请检查现场") from exc
+        audit.record("stop", ok=result.get("stop_confirmed") is True)
+        return result
 
     @app.post("/api/preview")
     def preview(request: PreviewRequest):

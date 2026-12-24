@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from common import config
+from sim_scene import scene
 from jetson.robot_client import RobotClient
 from robot.robot_server import ControllerBridge, RobotBackend, create_server
 from robot.trajectory_planner import plan_chunk
@@ -274,13 +275,15 @@ class ChunkPipelineTest(unittest.TestCase):
 
     def hardware_backend(self, **flags):
         """Hardware backend whose measured q lags q_d by 0.2 mrad on J1."""
-        cfg = {**self.cfg, **flags}
+        cfg = {**self.cfg, "hardware_jerk_rad_s3": 100.0, "collision_scene": scene(), **flags}
 
         class FakeBridge:
             def __init__(self, *args, **kwargs):
                 self.process = type("Process", (), {"poll": lambda self: None})()
                 self.q_d = list(cfg["initial_q"])
                 self.sent = []
+            def stop_loop(self):
+                pass
             def robot_state(self):
                 return {"q": [self.q_d[0] - 0.0002, *self.q_d[1:]],
                         "q_d": list(self.q_d), "q_command": list(self.q_d)}
@@ -304,24 +307,32 @@ class ChunkPipelineTest(unittest.TestCase):
         return backend
 
     def test_closed_loop_plans_from_q_d_and_keeps_absolute_targets(self):
-        backend = self.hardware_backend(_enable_hardware_closed_loop=True)
+        backend = self.hardware_backend(_enable_hardware_closed_loop=True, closed_loop_enabled=True,
+                                        _enable_model_chunk=True)
         state = backend.state()
         self.assertNotEqual(state["q"], state["q_d"])
         action = [0.0001] + [0.0] * 6
         observed = [state["q"][0] + 0.0001, *state["q"][1:]]  # measured slightly earlier
-        first = backend.queue_chunk([action], 0.05, observed, "a")
+        first = backend.queue_chunk([action], 0.05, observed, "a", "task")
         start, plan = backend.controller.sent[0]
         self.assertEqual(start, state["q_d"])
         self.assertAlmostEqual(plan["chunk_targets"][0][0], observed[0] + 0.0001, places=12)
         self.assertEqual(backend.state()["closed_loop"]["accepted_windows"], 1)
         # Later windows must continue exactly from the queued endpoint.
         with self.assertRaisesRegex(Exception, "queued endpoint"):
-            backend.queue_chunk([action], 0.05, state["q"], "b")
+            backend.queue_chunk([action], 0.05, state["q"], "b", "task")
         with self.assertRaisesRegex(Exception, "duplicate"):
-            backend.queue_chunk([action], 0.05, first["target_q"], "a")
+            backend.queue_chunk([action], 0.05, first["target_q"], "a", "task")
         with self.assertRaisesRegex(Exception, "interval"):
-            backend.queue_chunk([action], 0.1, first["target_q"], "b")
-        backend.queue_chunk([action], 0.05, first["target_q"], "b")
+            backend.queue_chunk([action], 0.1, first["target_q"], "b", "task")
+        backend.queue_chunk([action], 0.05, first["target_q"], "b", "task")
+
+    def test_hardware_rejects_gripper_without_dedicated_permission(self):
+        backend = self.hardware_backend(_enable_hardware_closed_loop=True,
+                                        closed_loop_enabled=True, _enable_model_chunk=True)
+        with self.assertRaisesRegex(ValueError, "separate permission"):
+            backend.queue_chunk([[0]*7+[1]], .05, backend.q, "one", "task")
+        self.assertEqual(backend.controller.sent, [])
 
     def test_chunk_validation_uses_q_d_and_expires_when_it_moves(self):
         backend = self.hardware_backend(_enable_trajectory=True, hardware_trajectory_max_velocity_rad_s=0.9,
