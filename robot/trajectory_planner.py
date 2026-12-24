@@ -76,6 +76,27 @@ class PlannedTrajectory:
         return position, velocity, acceleration
 
 
+def _native_curve(origin, goals, interval_s):
+    """Unchecked quintic for validated knots, before any timing decision."""
+    durations = np.full(len(goals), float(interval_s), dtype=np.float64)
+    knots = np.vstack((origin, goals))
+    velocities = np.zeros_like(knots)
+    for index in range(1, len(knots) - 1):
+        left = durations[index - 1]
+        right = durations[index]
+        velocities[index] = (knots[index + 1] - knots[index - 1]) / (left + right)
+    accelerations = np.zeros_like(knots)
+    for index in range(1, len(knots) - 1):
+        left = durations[index - 1]
+        right = durations[index]
+        accelerations[index] = (velocities[index + 1] - velocities[index - 1]) / (left + right)
+    starts = np.concatenate(([0.0], np.cumsum(durations)[:-1]))
+    return PlannedTrajectory(
+        origin, goals.copy(), durations, starts, float(durations.sum()),
+        velocities, accelerations,
+    )
+
+
 def plan_chunk(
     start: Sequence[float],
     targets: Sequence[Sequence[float]],
@@ -121,23 +142,9 @@ def plan_chunk(
             f"range=[{lower[joint_index]:.6f}, {upper[joint_index]:.6f}]"
         )
 
-    durations = np.full(len(goals), float(interval_s), dtype=np.float64)
-    knots = np.vstack((origin, goals))
-    velocities = np.zeros_like(knots)
-    for index in range(1, len(knots) - 1):
-        left = durations[index - 1]
-        right = durations[index]
-        velocities[index] = (knots[index + 1] - knots[index - 1]) / (left + right)
-    accelerations = np.zeros_like(knots)
-    for index in range(1, len(knots) - 1):
-        left = durations[index - 1]
-        right = durations[index]
-        accelerations[index] = (velocities[index + 1] - velocities[index - 1]) / (left + right)
-    starts = np.concatenate(([0.0], np.cumsum(durations)[:-1]))
-    candidate = PlannedTrajectory(
-        origin, goals.copy(), durations, starts, float(durations.sum()),
-        velocities, accelerations,
-    )
+    candidate = _native_curve(origin, goals, interval_s)
+    durations, starts = candidate.segment_duration_s, candidate.start_time_s
+    velocities, accelerations = candidate.knot_velocity, candidate.knot_acceleration
     times, _, speed, accel = sample_curve(candidate)
     def peak(values, offset=0, stop=None):
         region = values[offset:stop]

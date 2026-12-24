@@ -505,3 +505,29 @@ python3 -m jetson.action_test \
 | A → B Action Buffer | `ACCEPT` 时交付相同数量的 50 ms Segment 和一致的事件，B 校验后原样提交，不重拟合、不改时长。`REJECT`、`BRAKE`、`FAULT` 均不得提交。运动窗口与备用停止段原子提交。及时续接只替换未启动的备用段，制动开始后拒绝续接。 |
 
 `python3 -m unittest discover -s tests -p test_realtime.py` 可在已构建 C++ 模拟器的环境中联调。离线诊断使用 `python3 -m jetson.analyze_a033 build/test-02.jsonl`。统计中的 `above_legacy_delta` 是历史阈值对照。现有真机保护和现场验证要求仍然生效。
+
+### A033 三步离线拟合
+
+```bash
+python3 -m jetson.fit_three build/test-03.jsonl
+```
+
+可追加 `--out build/three-new.jsonl` 写入新文件。每条记录独立解码完整 H64，手臂取 50、100、150 ms 的绝对目标，夹爪保留 0、50、100 ms 的原始意图。以 q_d 为起点，假设首尾静止，stationary 单独报告观测是否符合静止判据。configured 使用仓库配置，experiment 使用仅离线生效的 `--tolerance`（默认 0.005 rad）。现有 fit_knots 固定起点和终点，只平滑中间两个目标。按原时长检查位置、1 kHz 速度和加速度、模拟 jerk。没有碰撞验证和执行入口。
+
+在首尾静止且各关节加速度绝对值不超过 a 时，速度绝对值至多为 a × min(t,T−t)。积分得到单关节位移上界 aT²/4。endpoint_over_bound 表示固定终点在这一假设下不可达的记录数，独立于采用的插值方式。
+
+### A033 离线参考风格对照
+
+在有示范文件的机器上从仓库根目录打包。可省略 --audit，仅跑示范组。输出文件使用新路径。
+
+```bash
+python3 -m server.style_compare pack style_ref/airgoal_001_p01AB_p02A/dataset build/style-input.npz --audit build/a033-check
+```
+
+在配置了 A033@12000 EMA FP32 的 RTX 仓库中使用同一份脚本和数据包。
+
+```bash
+python3 -m server.style_compare run build/style-input.npz build/style-result.json
+```
+
+完整实测 Q 经冻结的 Posterior 产生均值 z。每条示范分别取第 0、1 和首次闭爪前 32 个周期的观测，历史用 t−1、t，首帧缺失历史由原策略处理。每条轨迹分别用 prior_seed=0 和三个固定参考 z，action_seed=0，每个对照组检查原始输入与扩散噪声摘要一致。保存的真机图像仅用于离线对照，没有对应专家动作。arm_mae_rad 为相对输入示范的全 64×7 平均绝对误差，切换参考时仍以原示范为基准。first_rad 是第一步相对实测 q 的最大绝对位移。参考均值使用完整示范，含未来信息，不能据此估计自主任务成功率。

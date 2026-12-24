@@ -1042,6 +1042,35 @@ class StandardProbeTests(unittest.TestCase):
 
 
 class A033Diagnostics(unittest.TestCase):
+    def test_three_step_fit(self):
+        from realtime import CAMERAS
+        from jetson.fit_three import fit
+        cfg = config("robot")
+        ctx = wire(Context("task","run","a",STEP,"s",0,0,0,0))
+        result = reply(dict(id="a",task_id="task",context=ctx,camera_order=CAMERAS))
+        q = cfg["initial_q"]
+        row = dict(id="a",task_id="task",context=ctx,observed_q=q,
+                   state=dict(q=q,q_d=q,dq=[0.]*7),reply=result,has_history=True,replay={})
+        result["actions"] = [[0.]*7+[1.005] for _ in range(64)]
+        result["actions"][3][0] = .2
+        report = fit(row,cfg,.005)
+        self.assertFalse(report["executable"])
+        self.assertEqual(report["experiment"]["rejected_by"],[])
+        self.assertEqual(report["grip_raw"],[1.005]*3)
+        self.assertEqual(report["arm_ns"],[STEP,2*STEP,3*STEP])
+        self.assertEqual(report["grip_ns"],[0,STEP,2*STEP])
+        result["actions"][0][0] = .04
+        report = fit(row,cfg,.005)
+        trial = report["experiment"]
+        self.assertTrue(trial["rejected_by"])
+        self.assertGreater(trial["error_rad"],0)
+        self.assertLessEqual(trial["error_rad"],.005000001)
+        self.assertEqual(trial["knots_rad"][-1],report["configured"]["knots_rad"][-1])
+        self.assertEqual(report["configured"]["error_rad"],0)
+        result["actions"][-1][0] = float("nan")
+        with self.assertRaises(ValueError):
+            fit(row,cfg,.005)
+
     def test_read_only_shadow(self):
         from realtime import CAMERAS
         from jetson.shadow import replay
